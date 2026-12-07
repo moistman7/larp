@@ -400,6 +400,10 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    target_bounds: Option<(i32, i32)>,
+    marker_label: Option<crate::world_marker::LabelAnchor>,
+    projected_prompt: Option<(usize, crate::world_marker::ProjectedPrompt)>,
+    dialog_band: Option<(usize, f32)>,
     viewports: Vec<D3D12_VIEWPORT>,
     viewports_set: bool,
     scissors: Vec<RECT>,
@@ -2291,6 +2295,10 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            target_bounds,
+            marker_label,
+            projected_prompt,
+            dialog_band,
             viewports,
             viewports_set,
             scissors,
@@ -2353,6 +2361,10 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *target_bounds = None;
+        *marker_label = None;
+        *projected_prompt = None;
+        *dialog_band = None;
         viewports.reuse();
         *viewports_set = false;
         scissors.reuse();
@@ -2668,6 +2680,10 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        self.target_bounds = None;
+        self.marker_label = None;
+        self.projected_prompt = None;
+        self.dialog_band = None;
         if crate::host::host().is_none() {
             return;
         }
@@ -2684,6 +2700,14 @@ impl State {
                     "render target: no recorded view"
                 ),
             }
+        }
+        if crate::world_marker::enabled()
+            && let [record] = self.target_views.as_slice()
+            && let Some(texture) = crate::resource::host_resource(record.resource)
+        {
+            // SAFETY: the target has a live host resource.
+            let desc = unsafe { texture.GetDesc() };
+            self.target_bounds = Some((desc.Width as i32, desc.Height as i32));
         }
         self.depth_view = crate::descriptor::dsv_record(depth);
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
@@ -6444,6 +6468,8 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        self.marker_label = None;
+        self.projected_prompt = None;
         if self.masked_out() {
             return;
         }
@@ -6846,6 +6872,201 @@ impl State {
         true
     }
 
+    fn bind_world_markers(
+        &self,
+        list: &HostList,
+    ) -> Option<(
+        D3D12_CPU_DESCRIPTOR_HANDLE,
+        Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    )> {
+        let host = crate::host::host()?;
+        let [record] = self.target_views.as_slice() else {
+            return None;
+        };
+        let overlay = crate::resource::host_resource(record.resource)?;
+        let markers = crate::world_marker::target(host, overlay)?;
+        list.keep(&markers);
+        let original = host.rtv(0, Some(overlay), record.desc().as_ref());
+        let marker_rtv = host.rtv(1, Some(&markers), record.desc().as_ref());
+        let depth = self.depth_view.and_then(|d| {
+            let resource = crate::resource::host_resource(d.resource)?;
+            Some(host.dsv(resource, d.depth_desc().as_ref()))
+        });
+        // SAFETY: the layer has the overlay's dimensions and compatible RTV format.
+        unsafe {
+            list.list.OMSetRenderTargets(
+                1,
+                Some(&marker_rtv),
+                false,
+                depth.as_ref().map(std::ptr::from_ref),
+            )
+        };
+        Some((original, depth))
+    }
+
+    fn world_marker_viewport(
+        &self,
+        pipeline: &HostPipeline,
+        previous: Option<crate::world_marker::LabelAnchor>,
+    ) -> Option<(D3D12_VIEWPORT, Option<crate::world_marker::LabelAnchor>)> {
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        let shaders = pipeline
+            .stages
+            .iter()
+            .map(|stage| stage.shader.hash.as_str());
+        let (table_offset, bytes, label_binding) = crate::world_marker::anchor_constant(shaders)?;
+        // Word 11 is the clip-space x of the affine transform's origin.
+        let x = f32::from_le_bytes(self.ui_constant::<4>(table_offset, bytes, 11 * 4)?);
+        let label = label_binding.and_then(|(offset, starts_label)| {
+            if !starts_label && previous.is_none() {
+                return None;
+            }
+            let depth = self.ui_constant::<32>(offset, 32, 0)?;
+            if starts_label {
+                Some(crate::world_marker::LabelAnchor::for_batch(
+                    previous, depth, x,
+                ))
+            } else {
+                crate::world_marker::LabelAnchor::matching(previous, &depth)
+            }
+        });
+        let x = label.map_or(x, |label| label.x);
+        let (width, _) = crate::world_marker::canvas_size();
+        Some((crate::world_marker::fit_sprite(*viewport, x, width)?, label))
+    }
+
+    fn projected_prompt_viewport(
+        &mut self,
+        pipeline: &HostPipeline,
+        previous: Option<(usize, crate::world_marker::ProjectedPrompt)>,
+    ) -> Option<D3D12_VIEWPORT> {
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        let &[target] = self.targets.as_slice() else {
+            return None;
+        };
+        let (batch, offset, bytes) = crate::world_marker::PromptBatch::binding(pipeline)?;
+        let origin = self.prompt_origin(offset, bytes)?;
+        let previous = previous
+            .filter(|&(surface, _)| surface == target)
+            .map(|(_, state)| state);
+        let canvas = crate::world_marker::canvas_size();
+        let (prompt, anchor) =
+            crate::world_marker::ProjectedPrompt::advance(previous, batch, origin, canvas)?;
+        self.projected_prompt = Some((target, prompt));
+        crate::world_marker::fit_sprite(*viewport, anchor?, canvas.0)
+    }
+
+    fn prompt_origin(&self, offset: u64, bytes: u32) -> Option<[f32; 2]> {
+        let translation = self.ui_constant::<20>(offset, bytes, 11 * 4)?;
+        Some([
+            f32::from_le_bytes(translation[..4].try_into().unwrap()),
+            f32::from_le_bytes(translation[16..].try_into().unwrap()),
+        ])
+    }
+
+    fn ui_constant<const N: usize>(&self, offset: u64, bytes: u32, start: u64) -> Option<[u8; N]> {
+        let Root::Table(table) = self.roots_ref(false).first()? else {
+            return None;
+        };
+        let View::Constant(address, size) = crate::descriptor::view(table.checked_add(offset)?)?
+        else {
+            return None;
+        };
+        let mut data = [0; N];
+        if size != bytes
+            || start.checked_add(N as u64)? > u64::from(size)
+            || !crate::host::read_into(address.checked_add(start)? as *const u8, &mut data)
+        {
+            return None;
+        }
+        Some(data)
+    }
+
+    /// The single viewport of a draw over the whole wide interface canvas, into a target of the canvas' size.
+    fn whole_wide_canvas(&self) -> Option<D3D12_VIEWPORT> {
+        let canvas = crate::world_marker::canvas_size();
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        let whole = (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+            == (0.0, 0.0, canvas.0 as f32, canvas.1 as f32);
+        (whole && self.target_bounds == Some(canvas) && crate::world_marker::enabled()).then_some(*viewport)
+    }
+
+    fn dialog_viewport(&mut self, pipeline: &HostPipeline, indices: u32) -> Option<D3D12_VIEWPORT> {
+        let viewport = self.whole_wide_canvas()?;
+        let &[target] = self.targets.as_slice() else {
+            return None;
+        };
+        let pixel = pipeline
+            .stages
+            .iter()
+            .find_map(|stage| match stage.shader.hash.as_str() {
+                hash @ ("e370f602fa0db9b2" | "a1f23b1756077215" | "fb0b42420f99e5e7") => Some(hash),
+                _ => None,
+            })?;
+        let (slot, bytes) = crate::world_marker::transform_constant(pixel)?;
+        if pixel == "e370f602fa0db9b2"
+            && indices == CONFIRMATION_BACKPLATE_INDICES
+            && let Some(matrix) = self.ui_constant::<160>(slot, bytes, 8 * 4)
+        {
+            let at = |word: usize| {
+                f32::from_le_bytes(matrix[word * 4..word * 4 + 4].try_into().unwrap())
+            };
+            let transforms = [0, 16, 32].map(|i| [at(i), at(i + 3), at(i + 7)]);
+            if let Some(top) = dialog_band_top(transforms) {
+                self.dialog_band = Some((target, top));
+                return None;
+            }
+        }
+        let (_, top) = self.dialog_band.filter(|&(surface, _)| surface == target)?;
+        let origin = self.prompt_origin(slot, bytes)?;
+        fit_dialog_content(viewport, origin, top)
+    }
+
+    fn startup_prompt_viewport(&self, pipeline: &HostPipeline) -> Option<D3D12_VIEWPORT> {
+        if crate::hud_layout::state() != crate::hud_layout::HudState::Startup {
+            return None;
+        }
+        let viewport = self.whole_wide_canvas()?;
+        let (crate::world_marker::PromptBatch::Glyphs, offset, bytes) =
+            crate::world_marker::PromptBatch::binding(pipeline)?
+        else {
+            return None;
+        };
+        crate::world_marker::fit_startup_prompt(viewport, self.prompt_origin(offset, bytes)?)
+    }
+
+    fn pause_header_viewport(
+        &self,
+        pipeline: &HostPipeline,
+        indices: u32,
+        instances: u32,
+    ) -> Option<D3D12_VIEWPORT> {
+        let pixel = match indices {
+            PAUSE_HEADER_INDICES_UPPER => "a1f23b1756077215",
+            PAUSE_HEADER_INDICES_LOWER => "02c6cf86ca283ce1",
+            _ => return None,
+        };
+        if instances != 1
+            || self.targets.len() != 1
+            || !pipeline.stages.iter().any(|stage| stage.shader.hash.as_str() == pixel)
+        {
+            return None;
+        }
+        let viewport = self.whole_wide_canvas()?;
+        let (slot, bytes) = crate::world_marker::transform_constant(pixel)?;
+        let transform = self.ui_constant::<32>(slot, bytes, 32)?;
+        let words = std::array::from_fn(|i| {
+            f32::from_le_bytes(transform[i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        fit_pause_header(viewport, words)
+    }
+
     pub(crate) fn draw_indexed(
         &mut self,
         list: &HostList,
@@ -6855,6 +7076,8 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        let previous_label = self.marker_label.take();
+        let previous_prompt = self.projected_prompt.take();
         if self.masked_out() {
             return;
         }
@@ -6883,18 +7106,75 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
-            let hud = self.hud_viewport();
-            if let Some(viewport) = hud {
-                self.set_hud_scissors(list, viewport);
+            let (marker_targets, viewport) = if crate::world_marker::enabled() {
+                let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+                let world_layer = self.target_bounds == Some(crate::world_marker::canvas_size());
+                let depth_marker =
+                    world_layer && pipeline.is_some_and(crate::world_marker::draws_marker);
+                let projected_viewport = if world_layer && (depth_marker || previous_prompt.is_some()) {
+                    pipeline.and_then(|p| self.projected_prompt_viewport(p, previous_prompt))
+                } else {
+                    None
+                };
+                let dialog_viewport = if !depth_marker && projected_viewport.is_none() {
+                    pipeline.and_then(|p| self.dialog_viewport(p, indices))
+                } else {
+                    None
+                };
+                let marker_targets = (depth_marker || projected_viewport.is_some())
+                    .then(|| self.bind_world_markers(list))
+                    .flatten();
+                let marker_viewport = marker_targets.and_then(|_| {
+                    projected_viewport
+                        .map(|viewport| (viewport, None))
+                        .or_else(|| self.world_marker_viewport(pipeline?, previous_label))
+                });
+                let viewport = if let Some((viewport, label)) = marker_viewport {
+                    self.marker_label = label;
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| {
+                        format!(
+                            "world marker viewport x={} width={}",
+                            viewport.TopLeftX, viewport.Width
+                        )
+                    });
+                    Some(viewport)
+                } else {
+                    pipeline
+                        .and_then(|p| {
+                            self.startup_prompt_viewport(p)
+                                .or_else(|| self.pause_header_viewport(p, indices, instances))
+                        })
+                        .or(dialog_viewport)
+                };
+                (marker_targets, viewport)
+            } else {
+                (None, None)
+            };
+            let radar = if viewport.is_none() { self.hud_viewport() } else { None };
+            if let Some(radar) = radar {
+                self.set_hud_scissors(list, radar);
+            }
+            if let Some(viewport) = viewport.or(radar) {
                 viewports(list, &[viewport]);
             }
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
-            if hud.is_some() {
+            // SAFETY: an open list with live bindings.
+            unsafe { list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance) };
+            if let Some((original, depth)) = marker_targets {
+                // SAFETY: views this thread made for this draw; nothing since wrote their slots.
+                unsafe {
+                    list.list.OMSetRenderTargets(
+                        1,
+                        Some(&original),
+                        false,
+                        depth.as_ref().map(std::ptr::from_ref),
+                    )
+                };
+            }
+            if radar.is_some() {
                 scissors(list, &self.scissors);
+            }
+            if viewport.is_some() || radar.is_some() {
                 viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]
@@ -6912,6 +7192,118 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+}
+
+/// Index counts of the retail interface draws re-placed on the wide canvas: the one that carries the confirmation
+/// backplate's transforms, and the pause header's two backplate passes.
+const CONFIRMATION_BACKPLATE_INDICES: u32 = 90;
+const PAUSE_HEADER_INDICES_UPPER: u32 = 30;
+const PAUSE_HEADER_INDICES_LOWER: u32 = 144;
+
+fn fit_pause_header(
+    viewport: D3D12_VIEWPORT,
+    [xx, xy, _, x, yx, yy, _, y]: [f32; 8],
+) -> Option<D3D12_VIEWPORT> {
+    let authored_width = viewport.Height * 16.0 / 9.0;
+    let scale = viewport.Width / authored_width;
+    // Both backplate passes use a 16:9-wide stage centered at the top edge.
+    let authored_xx = 2.0 / 65520.0;
+    if scale <= 1.0
+        || !(0.997..=1.003).contains(&y)
+        || !(-0.002..=0.002).contains(&x)
+        || !(-1e-8..=1e-8).contains(&xy)
+        || !(-1e-8..=1e-8).contains(&yx)
+        || !(-5.4e-6..=-5.0e-6).contains(&yy)
+        || !((authored_xx * 0.99)..=(authored_xx * 1.01)).contains(&(xx * scale))
+    {
+        return None;
+    }
+    let width = viewport.Width * scale;
+    Some(D3D12_VIEWPORT {
+        TopLeftX: (viewport.Width - width) / 2.0,
+        Width: width,
+        ..viewport
+    })
+}
+
+fn dialog_band_top(transforms: [[f32; 3]; 3]) -> Option<f32> {
+    let [[_, _, upper], [_, _, footer], [_, _, top]] = transforms;
+    // The confirmation backplate is three rectangles across the full stage.
+    let full_width = transforms
+        .iter()
+        .all(|[scale, center, _]| (*scale - 2.0 / 65520.0).abs() < 1e-8 && center.abs() < 1e-5);
+    (full_width && (upper - footer - 1.0).abs() < 1e-5 && (-0.75..=-0.25).contains(&top))
+        .then_some(top)
+}
+
+fn fit_dialog_content(
+    viewport: D3D12_VIEWPORT,
+    [x, y]: [f32; 2],
+    top: f32,
+) -> Option<D3D12_VIEWPORT> {
+    // The backplate and right-aligned controls already use the full viewport.
+    if !(-1.0..=-0.3).contains(&x) || !(-1.0..=top).contains(&y) {
+        return None;
+    }
+    Some(D3D12_VIEWPORT {
+        Width: viewport.Height * 16.0 / 9.0,
+        ..viewport
+    })
+}
+
+#[cfg(test)]
+mod wide_ui_tests {
+    use super::*;
+
+    #[test]
+    fn wide_pause_header_expands_both_backplate_passes_from_the_center() {
+        for width in [5160.0, 7680.0] {
+            let viewport = D3D12_VIEWPORT {
+                Width: width,
+                Height: 2160.0,
+                MaxDepth: 1.0,
+                ..Default::default()
+            };
+            for (xx, yy, y) in [(1.529e-5, -5.19e-6, 1.0), (1.53e-5, -5.23e-6, 0.9997685)] {
+                let mut transform = [xx * 7680.0 / width, 0.0, 0.0, 0.0, 0.0, yy, 0.0, y];
+                let placed = fit_pause_header(viewport, transform).unwrap();
+                assert!((placed.TopLeftX + placed.Width / 2.0 - width / 2.0).abs() < 0.001);
+                assert!((placed.Width * 3840.0 / width - width).abs() < 0.001);
+                assert_eq!((placed.TopLeftY, placed.Height), (0.0, 2160.0));
+                transform[3] = 0.12;
+                assert!(fit_pause_header(viewport, transform).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn wide_confirmation_keeps_proportions_without_moving_the_controls() {
+        let width = 2.0 / 65520.0;
+        let rectangles = [
+            [width, 0.0, 0.2712073],
+            [width, 0.0, -0.7287927],
+            [width, 0.0, -0.4590658],
+        ];
+        let top = dialog_band_top(rectangles).unwrap();
+        let mut ordinary = rectangles;
+        ordinary[2][1] = 0.5;
+        assert_eq!(dialog_band_top(ordinary), None);
+        for canvas_width in [5160.0, 7680.0] {
+            let viewport = D3D12_VIEWPORT {
+                Width: canvas_width,
+                Height: 2160.0,
+                MaxDepth: 1.0,
+                ..Default::default()
+            };
+            let text = fit_dialog_content(viewport, [-0.9195309, -0.6552398], top).unwrap();
+            assert_eq!(
+                (text.TopLeftX, text.Width, text.Height),
+                (0.0, 3840.0, 2160.0)
+            );
+            assert!(fit_dialog_content(viewport, [0.9551576, -0.9207352], top).is_none());
+            assert!(fit_dialog_content(viewport, [-0.9195309, 0.914294], top).is_none());
         }
     }
 }

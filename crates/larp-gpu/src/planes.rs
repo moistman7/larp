@@ -44,6 +44,9 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use crate::hud_layout::Frame;
+use crate::hud_plane::{self, Layout, Split};
+
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
 // The HDR gain (flags & 4): a copy of the final picture pass's 10-bit target
@@ -179,9 +182,9 @@ float4 interface_hdr10(float4 v) {
     float3 c = v.a > 0.0 ? saturate(v.rgb / v.a) : 0.0;
     return float4(hdr10(pow(c, gamma) * ui_nits) * v.a, v.a);
 }
-float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
-    if ((flags & 4u) != 0u) return sdr_lifted(col, c.uv);
+// `uv`: where `col` was read in the plane (the HDR gain is looked up there).
+float4 apply_color(float4 col, float2 uv) {
+    if ((flags & 4u) != 0u) return sdr_lifted(col, uv);
     if ((flags & 8u) != 0u) return interface_hdr10(col);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
@@ -204,7 +207,15 @@ float4 texel(Corner c) : SV_Target {
     }
     return col;
 }
+float4 texel(Corner c) : SV_Target {
+    return apply_color(plane.Sample(stretch, c.uv), c.uv);
+}
 "#;
+
+pub(super) fn shader_source() -> &'static str {
+    static COMBINED: OnceLock<String> = OnceLock::new();
+    COMBINED.get_or_init(|| [SOURCE, hud_plane::SOURCE].concat())
+}
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
@@ -386,6 +397,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
+    split: Option<Split>,
     made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
 }
 
@@ -394,9 +406,11 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| match Pass::new(device) {
+fn pass(device: &ID3D12Device, wide: bool) -> Option<&'static Pass> {
+    static STOCK: OnceLock<Option<Pass>> = OnceLock::new();
+    static WIDE: OnceLock<Option<Pass>> = OnceLock::new();
+    let cached = if wide { &WIDE } else { &STOCK };
+    cached.get_or_init(|| match Pass::new(device, wide) {
         Ok(pass) => Some(pass),
         Err(e) => {
             tracing::warn!(error = %e, "present planes: nothing to draw them with, only the first is shown, if it has the window's size");
@@ -407,11 +421,13 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+    fn new(device: &ID3D12Device, wide: bool) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: EACH,
+            // Ours (plane, HDR gain, motion vectors), then the wide pass's
+            // cuts (`hud_plane::CUTS`).
+            NumDescriptors: if wide { hud_plane::CUTS + 1 } else { EACH },
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -435,6 +451,10 @@ impl Pass {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
+            D3D12_ROOT_PARAMETER {
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                ..hud_plane::CONSTANTS
+            },
         ];
         let sampler = D3D12_STATIC_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
@@ -449,7 +469,7 @@ impl Pass {
             ..Default::default()
         };
         let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: params.len() as u32,
+            NumParameters: if wide { 3 } else { 2 },
             pParameters: params.as_ptr(),
             NumStaticSamplers: 1,
             pStaticSamplers: &sampler,
@@ -466,7 +486,7 @@ impl Pass {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: VIEWS,
+                NumDescriptors: VIEWS * if wide { hud_plane::DESCRIPTORS } else { EACH },
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
@@ -477,8 +497,125 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
+                split: wide.then(|| Split::new(device)).transpose()?,
                 made: Mutex::default(),
             })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_plane(
+        &self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        target: D3D12_CPU_DESCRIPTOR_HANDLE,
+        size: [u32; 2],
+        plane: &ID3D12Resource,
+        viewed: DXGI_FORMAT,
+        pipeline: &ID3D12PipelineState,
+        layout: Option<Layout>,
+        blend: bool,
+        legacy: bool,
+        moved: Option<Moved>,
+    ) {
+        let each = if self.split.is_some() { hud_plane::DESCRIPTORS } else { EACH };
+        let slot = (self.next.fetch_add(1, Ordering::Relaxed) % VIEWS) * each;
+        let lifted = hdr();
+        let view = |viewed: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: viewed,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + ((slot + i) * self.step) as usize };
+        let cpu = at(0);
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot * self.step) };
+        // SAFETY: an open list; a slot of our heap; live resources and objects
+        // (the pass's own live as long as the process).
+        unsafe {
+            device.CreateShaderResourceView(plane, Some(&view(viewed)), cpu);
+            crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+            // Local change (HDR): the gain copy, a null view without one. A copy
+            // the final pass has not refreshed lately (it did not run: an
+            // ability's screen overlay, a cutscene or a menu has the title draw
+            // its picture another way) is no gain either; else its highlights
+            // stay where they were, lifted over whatever is drawn there now.
+            let gain = if lifted && gain_fresh() {
+                held(&GAIN).as_ref().filter(|g| g.readable).map(|g| g.texture.clone())
+            } else {
+                None
+            };
+            device.CreateShaderResourceView(gain.as_ref(), Some(&view(DXGI_FORMAT_R10G10B10A2_UNORM)), at(1));
+            // The motion vectors only where there is a gain to move.
+            let moved = moved.filter(|_| gain.is_some() && !blend);
+            let vectors = moved.as_ref().map(|m| m.vectors);
+            let vectors_viewed = vectors.map_or(DXGI_FORMAT_R16G16_FLOAT, |v| typed(v.GetDesc().Format));
+            device.CreateShaderResourceView(vectors, Some(&view(vectors_viewed)), at(2));
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            let split = self.split.as_ref().zip(layout);
+            if let Some((split, layout)) = split {
+                split.bind(device, list, &self.root, cpu.ptr, self.step as usize, gpu, layout);
+            } else {
+                list.SetGraphicsRootSignature(&self.root);
+            }
+            list.SetPipelineState(pipeline);
+            list.SetGraphicsRootDescriptorTable(0, gpu);
+            let native = crate::hdr::hdr_active();
+            let look = hdr_look();
+            let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+            let paper_white = if lifted { look.paper } else { crate::hdr::paper_white() };
+            let flags: u32 = match (lifted, native, blend) {
+                (true, _, false) => 4,
+                (true, _, true) => 8,
+                (false, true, true) => 2,
+                (false, true, false) => 1,
+                (false, false, _) => 0,
+            };
+            let constants: [u32; CONSTANTS] = [
+                exposure_mul.to_bits(),
+                paper_white.to_bits(),
+                flags,
+                look.peak.to_bits(),
+                look.gamma.to_bits(),
+                look.ui.to_bits(),
+                moved.as_ref().map_or(0.0, |m| m.scale[0]).to_bits(),
+                moved.as_ref().map_or(0.0, |m| m.scale[1]).to_bits(),
+                moved.as_ref().map_or(0.0, |m| m.size[0] as f32).to_bits(),
+                moved.as_ref().map_or(0.0, |m| m.size[1] as f32).to_bits(),
+                moved.as_ref().map_or(0.0, |m| m.back.clamp(0.0, 1.0)).to_bits(),
+            ];
+            list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+            let window_viewport = aspect_viewport(size);
+            let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: size[0] as f32,
+                Height: size[1] as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            });
+            if blend && legacy && !crate::hud_layout::active()
+                && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+                let source = plane.GetDesc();
+                if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
+                    let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                    vp.TopLeftX += (vp.Width - width) * 0.5;
+                    vp.Width = width;
+                }
+            }
+            if !blend && window_viewport.is_some() {
+                list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
+            }
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.RSSetViewports(&[vp]);
+            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.DrawInstanced(3, 1, 0, 0);
+            if let Some((split, Layout::CenterHud(_))) = split {
+                split.unbind(list);
+            }
         }
     }
 
@@ -503,7 +640,11 @@ impl Pass {
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let ps = if self.split.is_some() {
+            crate::host::compile(shader_source(), s!("texel_hud"), s!("ps_5_1"))?
+        } else {
+            crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?
+        };
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -594,6 +735,15 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+pub(crate) fn can_copy_scene(scene: [u32; 2], output: [u32; 2], ui: Frame) -> bool {
+    scene == output
+        && !exposure_active()
+        // Local change (HDR): an HDR10 back buffer of ours is drawn into, never copied into.
+        && !hdr()
+        && aspect_viewport(output).is_none()
+        && Layout::for_plane((u64::from(scene[0]), scene[1]), output, false, ui).is_none()
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -603,8 +753,9 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+    ui: Frame,
 ) -> bool {
-    record_moved(host, list, back, size, format, plane, viewed, blend, None)
+    record_moved(host, list, back, size, format, plane, viewed, blend, ui, None)
 }
 
 /// Local change (HDR under frame generation): a generated frame is lifted by
@@ -633,100 +784,52 @@ pub(crate) fn record_moved(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+    ui: Frame,
     moved: Option<Moved>,
 ) -> bool {
-    let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let lifted = hdr();
-    let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % (VIEWS / EACH)) * EACH;
-    let view = |viewed: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: viewed,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
+    let layout = ui.canvas.and_then(|_| {
+        // SAFETY: the source resource is held through the draw.
+        let desc = unsafe { plane.GetDesc() };
+        Layout::for_plane((desc.Width, desc.Height), size, blend, ui)
+    });
+    record_plane(host, list, back, size, format, plane, viewed, blend, layout, ui.canvas.is_none(), moved)
+}
+
+pub(crate) fn record_markers(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+) {
+    record_plane(host, list, back, size, format, plane, viewed, true, None, false, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_plane(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    layout: Option<Layout>,
+    legacy: bool,
+    moved: Option<Moved>,
+) -> bool {
+    let pipeline = |wide| {
+        let pass = pass(&host.device, wide)?;
+        Some((pass, pass.pipeline(&host.device, format, blend)?))
     };
-    let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + i) * pass.step) as usize };
-    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    let Some((pass, pipeline)) = layout.and_then(|_| pipeline(true)).or_else(|| pipeline(false)) else {
+        return false;
+    };
     let target = host.rtv(0, Some(back), None);
-    // SAFETY: an open list; a slot of our heap; live resources and objects
-    // (the pass's own live as long as the process).
-    unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view(viewed)), cpu(0));
-        crate::shows::wrote(cpu(0), Some(plane), "as a pass's view of a plane");
-        // Local change (HDR): the gain copy, a null view without one. A copy
-        // the final pass has not refreshed lately (it did not run: an
-        // ability's screen overlay, a cutscene or a menu has the title draw
-        // its picture another way) is no gain either; else its highlights
-        // stay where they were, lifted over whatever is drawn there now.
-        let gain = if lifted && gain_fresh() {
-            held(&GAIN).as_ref().filter(|g| g.readable).map(|g| g.texture.clone())
-        } else {
-            None
-        };
-        host.device.CreateShaderResourceView(gain.as_ref(), Some(&view(DXGI_FORMAT_R10G10B10A2_UNORM)), cpu(1));
-        // The motion vectors only where there is a gain to move.
-        let moved = moved.filter(|_| gain.is_some() && !blend);
-        let vectors = moved.as_ref().map(|m| m.vectors);
-        let vectors_viewed = vectors.map_or(DXGI_FORMAT_R16G16_FLOAT, |v| typed(v.GetDesc().Format));
-        host.device.CreateShaderResourceView(vectors, Some(&view(vectors_viewed)), cpu(2));
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        list.SetGraphicsRootSignature(&pass.root);
-        list.SetPipelineState(&pipeline);
-        list.SetGraphicsRootDescriptorTable(0, gpu);
-        let native = crate::hdr::hdr_active();
-        let look = hdr_look();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = if lifted { look.paper } else { crate::hdr::paper_white() };
-        let flags: u32 = match (lifted, native, blend) {
-            (true, _, false) => 4,
-            (true, _, true) => 8,
-            (false, true, true) => 2,
-            (false, true, false) => 1,
-            (false, false, _) => 0,
-        };
-        let constants: [u32; CONSTANTS] = [
-            exposure_mul.to_bits(),
-            paper_white.to_bits(),
-            flags,
-            look.peak.to_bits(),
-            look.gamma.to_bits(),
-            look.ui.to_bits(),
-            moved.as_ref().map_or(0.0, |m| m.scale[0]).to_bits(),
-            moved.as_ref().map_or(0.0, |m| m.scale[1]).to_bits(),
-            moved.as_ref().map_or(0.0, |m| m.size[0] as f32).to_bits(),
-            moved.as_ref().map_or(0.0, |m| m.size[1] as f32).to_bits(),
-            moved.as_ref().map_or(0.0, |m| m.back.clamp(0.0, 1.0)).to_bits(),
-        ];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let window_viewport = aspect_viewport(size);
-        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        });
-        if blend && !crate::hud_layout::active()
-            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
-            let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
-        }
-        if !blend && window_viewport.is_some() {
-            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
-        }
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[vp]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
-        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-        list.DrawInstanced(3, 1, 0, 0);
-    }
+    pass.draw_plane(&host.device, list, target, size, plane, viewed, &pipeline, layout, blend, legacy, moved);
     true
 }
 
@@ -886,6 +989,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn intro_in_a_native_size_backbuffer_uses_composition_instead_of_copy() {
+        use crate::hud_layout::HudState;
+
+        let output = [5120, 1440];
+        let mut ui = Frame { state: HudState::Video, canvas: Some((7680, 2160)), centered: true };
+        assert!(!can_copy_scene(output, output, ui));
+        assert_eq!(Layout::for_plane((5120, 1440), output, false, ui), Some(Layout::Fit([0.25, 0.75])));
+        ui.state = HudState::Loading;
+        assert!(can_copy_scene(output, output, ui));
+        ui.state = HudState::Gameplay;
+        assert!(can_copy_scene(output, output, ui));
+    }
+
+    #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
         assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
         assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
@@ -898,5 +1015,251 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+    };
+
+    #[test]
+    fn native_hud_composes_fit_and_center_layouts_on_warp() {
+        use std::time::{Duration, Instant};
+        use windows::core::Interface;
+
+        // The debug layer and GPU-based validation are process-wide: on request only, as
+        // `LARP_TEST_GBV` gives them to larp-shader's device tests.
+        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
+        // SAFETY: this test owns the resources and waits for each WARP submission.
+        unsafe {
+            if gbv {
+                let mut debug: Option<ID3D12Debug1> = None;
+                D3D12GetDebugInterface(&mut debug).expect("LARP_TEST_GBV: no debug interface");
+                let debug = debug.expect("LARP_TEST_GBV: no ID3D12Debug1 for GPU-based validation");
+                debug.EnableDebugLayer();
+                debug.SetEnableGPUBasedValidation(true);
+            }
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let info = gbv.then(|| {
+                device
+                    .cast::<ID3D12InfoQueue>()
+                    .expect("LARP_TEST_GBV: the device has no info queue")
+            });
+            let size = [64, 8];
+            let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let make_texture = || {
+                let mut resource: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            CreationNodeMask: 1,
+                            VisibleNodeMask: 1,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(size[0]),
+                            Height: size[1],
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap();
+                resource.unwrap()
+            };
+            let source = make_texture();
+            let target = make_texture();
+            let rtvs: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 2,
+                    ..Default::default()
+                })
+                .unwrap();
+            let source_rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
+            let target_rtv = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: source_rtv.ptr
+                    + device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
+                        as usize,
+            };
+            device.CreateRenderTargetView(&source, None, source_rtv);
+            device.CreateRenderTargetView(&target, None, target_rtv);
+            let pass = Pass::new(&device, true).unwrap();
+            let pipeline = pass.pipeline(&device, format, true).unwrap();
+            let stock = Pass::new(&device, false).unwrap();
+            let stock_pipeline = stock.pipeline(&device, format, true).unwrap();
+
+            let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            let read = D3D12_RESOURCE_STATES(
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+                    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+            );
+            let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            let transition = crate::host::transition;
+            list.ClearRenderTargetView(source_rtv, &[0.0; 4], None);
+            list.ClearRenderTargetView(
+                source_rtv,
+                &[1.0, 0.0, 0.0, 1.0],
+                Some(&[RECT {
+                    left: 2,
+                    top: 0,
+                    right: 6,
+                    bottom: 8,
+                }]),
+            );
+            list.ClearRenderTargetView(
+                source_rtv,
+                &[0.0, 1.0, 0.0, 1.0],
+                Some(&[RECT {
+                    left: 30,
+                    top: 0,
+                    right: 36,
+                    bottom: 8,
+                }]),
+            );
+            list.ResourceBarrier(&[transition(&source, rt, read)]);
+
+            for submission in 1..=5 {
+                if submission == 5 {
+                    list.ResourceBarrier(&[transition(&source, read, rt)]);
+                    list.ClearRenderTargetView(
+                        source_rtv,
+                        &[0.0, 0.0, 1.0, 1.0],
+                        Some(&[RECT { left: 0, top: 0, right: 9, bottom: 8 }]),
+                    );
+                    list.ResourceBarrier(&[transition(&source, rt, read)]);
+                }
+                list.ClearRenderTargetView(target_rtv, &[0.0, 0.0, 0.0, 1.0], None);
+                let layout = match submission {
+                    3 => Some(Layout::Fit([0.25, 0.75])),
+                    4 => Layout::for_plane((64, 8), size, true, Frame {
+                        state: crate::hud_layout::HudState::Map,
+                        canvas: Some((64, 8)),
+                        centered: true,
+                    }),
+                    _ => Some(Layout::CenterHud([0.25, 0.75])),
+                };
+                let (draw, program) = if layout.is_some() { (&pass, &pipeline) } else { (&stock, &stock_pipeline) };
+                draw.draw_plane(
+                    &device,
+                    &list,
+                    target_rtv,
+                    size,
+                    &source,
+                    format,
+                    program,
+                    layout,
+                    true,
+                    false,
+                    None,
+                );
+                list.ResourceBarrier(&[transition(&target, rt, copy)]);
+                let (pixels, footprint) =
+                    crate::capture::read_back(&device, &list, &target).unwrap();
+                list.ResourceBarrier(&[transition(&target, copy, rt)]);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, submission).unwrap();
+                let start = Instant::now();
+                while fence.GetCompletedValue() < submission {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "HUD submission timed out"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if let Some(info) = &info {
+                    for index in 0..info.GetNumStoredMessages() {
+                        let mut len = 0;
+                        info.GetMessage(index, None, &mut len).unwrap();
+                        let mut storage = vec![0_u64; len.div_ceil(8)];
+                        let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        info.GetMessage(index, Some(message), &mut len).unwrap();
+                        let message = &*message;
+                        if message.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                            let text = std::slice::from_raw_parts(
+                                message.pDescription,
+                                message.DescriptionByteLength,
+                            );
+                            panic!("{}", String::from_utf8_lossy(text));
+                        }
+                    }
+                }
+                device.GetDeviceRemovedReason().unwrap();
+                let mut mapped = std::ptr::null_mut();
+                pixels.Map(0, None, Some(&mut mapped)).unwrap();
+                let row = std::slice::from_raw_parts(
+                    mapped.cast::<u8>().add(footprint.Offset as usize),
+                    size[0] as usize * 4,
+                );
+                let pixel = |x: usize| &row[x * 4..x * 4 + 4];
+                if submission == 5 {
+                    assert_eq!(pixel(3), [0, 0, 255, 255]);
+                    assert_eq!(pixel(19), [0, 0, 0, 255]);
+                } else if submission == 4 {
+                    assert_eq!(pixel(3), [255, 0, 0, 255]);
+                    assert_eq!(pixel(19), [0, 0, 0, 255]);
+                } else {
+                    assert_eq!(pixel(3), [0, 0, 0, 255]);
+                    assert_eq!(pixel(if submission == 3 { 18 } else { 19 }), [255, 0, 0, 255]);
+                }
+                assert_eq!(pixel(32), [0, 255, 0, 255]);
+                pixels.Unmap(0, None);
+                if submission < 5 {
+                    allocator.Reset().unwrap();
+                    list.Reset(&allocator, None).unwrap();
+                }
+            }
+
+            let reads_cuts = crate::host::compile(
+                "Buffer<uint> cuts : register(t1); RWBuffer<uint> dest : register(u0);
+                 [numthreads(1, 1, 1)] void main() { dest[0] = cuts[0]; }",
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+            )
+            .unwrap();
+            let split = pass.split.as_ref().unwrap();
+            let rejected = device.CreateComputePipelineState::<ID3D12PipelineState>(
+                &D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&split.compute_root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: reads_cuts.as_ptr().cast(),
+                        BytecodeLength: reads_cuts.len(),
+                    },
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                rejected.err().map(|error| error.code()),
+                Some(windows::Win32::Foundation::E_INVALIDARG),
+                "the split pass must reject a shader reading its own output as an SRV"
+            );
+        }
     }
 }

@@ -164,10 +164,8 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
         after[offset..offset + 4].copy_from_slice(&displacement.to_le_bytes());
         changes.push(Change { address, before, after });
     }
-    // A centered stage is itself 16:9, so the title's original comparison
-    // already takes this branch in that mode. Wider stages must also take
-    // it, otherwise the title narrows them to 16:9. Install it once for both
-    // modes so a later layout change needs no live code patch.
+    // Both HUD placements keep a wide stage, which the title would narrow
+    // to 16:9 without this branch.
     {
         let rva = 0x032b_e289_u32;
         let file_offset = info.rva_to_file_offset(rva).context("HUD rectangle branch missing")? as usize;
@@ -204,6 +202,6 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
     // SAFETY: memory remains allocated until process termination.
     let actual = unsafe { (*(memory as *const AtomicU64)).load(Ordering::Relaxed) };
     STAGE_ADDRESS.store(memory, Ordering::Release);
-    println!("hud            experimental virtual stage {}x{} ({} verified patches)", actual as u32, actual >> 32, applied);
+    println!("hud            virtual stage {}x{} ({} verified patches)", actual as u32, actual >> 32, applied);
     Ok(())
 }

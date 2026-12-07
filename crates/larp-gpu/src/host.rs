@@ -10706,6 +10706,21 @@ impl Host {
         Ok(())
     }
 
+    pub(crate) fn initialize_marker_layer(&self, markers: &ID3D12Resource) -> windows::core::Result<()> {
+        let list = self.new_list()?;
+        list.keep(markers);
+        // SAFETY: the target starts in render-target state on this open list.
+        unsafe { list.list.ClearRenderTargetView(self.rtv(0, Some(markers), None), &[0.0; 4], None) };
+        list.close();
+        if late() {
+            self.execute_own(&list, std::iter::empty());
+        } else {
+            self.execute(&[&list]);
+        }
+        retire(list);
+        Ok(())
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. `textures` are the title textures the copy or plane draws
@@ -16847,13 +16862,10 @@ impl Host {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
-        // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
-        // Local change (HDR): an HDR10 back buffer of ours is drawn into, never copied into.
-        let whole = own == (width, height)
-            && !crate::planes::exposure_active()
-            && !crate::planes::hdr()
-            && crate::planes::aspect_viewport([width, height]).is_none();
+        // Local change (HDR): an HDR10 back buffer of ours is drawn into, never copied into
+        // (`planes::can_copy_scene` asks `planes::hdr`).
+        let ui = crate::hud_layout::frame();
+        let whole = crate::planes::can_copy_scene([own.0, own.1], [width, height], ui);
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -17008,10 +17020,20 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], out, texture, format, false);
+                    crate::planes::record(self, list, &back, [width, height], out, texture, format, false, ui);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], out, &plane.0.texture, plane.1, true);
+                    if ui.canvas.is_some()
+                        && let Some(markers) = crate::world_marker::layer(&plane.0.texture)
+                    {
+                        let draw = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                        let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                        list.ResourceBarrier(&[transition(&markers, draw, read)]);
+                        crate::planes::record_markers(self, list, &back, [width, height], out, &markers, plane.1);
+                        list.ResourceBarrier(&[transition(&markers, read, draw)]);
+                        copy.keep(&markers);
+                    }
+                    crate::planes::record(self, list, &back, [width, height], out, &plane.0.texture, plane.1, true, ui);
                 }
             }
             let capture = crate::capture::wanted(frame)

@@ -197,13 +197,22 @@ pub fn run(
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
-                anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
+            let retail_series_x = !series_s && hash.as_str() == crate::hooks::RETAIL_BUILD;
+            let virtual_hud = larp_hle::modules::d3d12x::virtual_hud();
+            let legacy = if virtual_hud && retail_series_x {
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
                 crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+                // SAFETY: the virtual stage installer verified the retail image.
+                unsafe { larp_hle::ultrawide::install(image.base()) }.map_err(anyhow::Error::msg)?;
+                larp_hle::modules::d3d12x::set_active_virtual_size(size);
                 size
             } else {
+                if virtual_hud {
+                    println!(
+                        "hud            virtual HUD needs retail Series X: the radar placement is used"
+                    );
+                }
                 (3840, 2160)
             };
             // SAFETY: the mapped image is live and no title thread has started.
@@ -244,7 +253,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
-    if larp_hle::modules::d3d12x::virtual_hud()
+    if larp_gpu::hud_layout::active_virtual_size().is_some()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)
@@ -848,7 +857,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -905,6 +914,9 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
+        ("virtual_hud", "LARP_EXPERIMENTAL_VIRTUAL_HUD", |v| {
+            (v == "0").then_some("0")
+        }),
         ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),

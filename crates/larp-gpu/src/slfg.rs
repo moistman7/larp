@@ -149,7 +149,7 @@ pub(crate) fn draw_hudless(
             before.push(t(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
         }
         list.ResourceBarrier(&before);
-        let drawn = crate::planes::record(host, list, &target, size, out, &source, scene_format, false);
+        let drawn = crate::planes::record(host, list, &target, size, out, &source, scene_format, false, crate::hud_layout::frame());
         let mut after = vec![t(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
         if copy.is_some() {
             after.push(t(&source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
