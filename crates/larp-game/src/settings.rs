@@ -90,8 +90,9 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::HdrGame | Target::HdrUi => Some("hdr_paper_white of options.ini"),
-            Target::HdrPeak => Some("hdr_peak of options.ini"),
+            Target::HdrGame => Some("the launcher's game brightness"),
+            Target::HdrUi => Some("the launcher's game brightness"),
+            Target::HdrPeak => Some("the launcher's peak brightness"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
@@ -501,12 +502,12 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_TEXTURE_DETAIL"),
     },
     // Local change: HDR brightness, while it runs (no variable: the launcher's
-    // hdr_paper_white and hdr_peak are only where these start).
+    // brightness and peak are only where these start).
     Setting {
         key: "hdr_game_brightness",
         page: Page::Picture,
         label: "HDR game brightness",
-        about: "With HDR on: how bright the game's white is (paper white), in nits. Shadows and mid-tones scale with it; highlights still roll off to the HDR peak.",
+        about: "With HDR on: the game's brightness: how bright its white is, in nits. Shadows and mid-tones scale with it; highlights still roll off to the HDR peak.",
         target: Target::HdrGame,
         choices: NITS,
         when: When::Now,
