@@ -14779,8 +14779,10 @@ impl Host {
         }
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
+        // Local change (HDR): an HDR10 back buffer of ours is drawn into, never copied into.
         let whole = own == (width, height)
             && !crate::planes::exposure_active()
+            && !crate::planes::hdr()
             && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -14826,7 +14828,10 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
+        // Local change (HDR): the window's format, which under HDR of ours is
+        // HDR10 whatever the title's picture is.
+        let out = crate::planes::out_format(format);
+        if (p.width, p.height, p.format) != (width, height, out) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
@@ -14834,16 +14839,16 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), width, height, out, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
-                    (p.width, p.height, p.format) = (width, height, format);
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    (p.width, p.height, p.format) = (width, height, out);
+                    crate::hdr::apply_swap_chain(&p.swap_chain, out);
                     tracing::info!(
                         width,
                         height,
-                        format = format.0,
+                        format = out.0,
                         frame,
                         "swap chain: buffers made again for another size or format"
                     );
@@ -14922,10 +14927,10 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(self, list, &back, [width, height], out, texture, format, false);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, &back, [width, height], out, &plane.0.texture, plane.1, true);
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -14943,7 +14948,7 @@ impl Host {
             }
             // The layer's panel over the frame, if one shows.
             let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+                if crate::overlay::shown() { crate::overlay::record(self, list, &back, out, width, height) } else { None };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -15085,6 +15090,11 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
+            // Local change (HDR): with `LARP_HDR` on and the window's monitor in
+            // HDR mode, the buffers are made HDR10 (`crate::planes` lifts the
+            // title's SDR picture into it); else the title's own HDR10, if
+            // asked for (`LARP_HDR_NATIVE`), or SDR.
+            let format = if crate::planes::hdr_wanted() { hdr_buffers(&swap_chain, width, height).unwrap_or(format) } else { format };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -15142,6 +15152,48 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
             })
+        }
+    }
+}
+
+/// Local change (HDR from an SDR base): makes `swap_chain`'s buffers HDR10
+/// (10-bit, PQ, Rec. 2020) if the monitor it shows on is in HDR mode; their
+/// format if so, `None` (buffers as they were) if not. Says why, once.
+fn hdr_buffers(swap_chain: &IDXGISwapChain3, width: u32, height: u32) -> Option<DXGI_FORMAT> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    // HDR10: what DLSS frame generation shows generated frames on (an scRGB
+    // swap chain had it show none).
+    let hdr10 = DXGI_FORMAT_R10G10B10A2_UNORM;
+    // SAFETY: our swap chain, no buffer of it held yet.
+    let made = unsafe {
+        (|| -> windows::core::Result<bool> {
+            let output: windows::Win32::Graphics::Dxgi::IDXGIOutput6 = swap_chain.GetContainingOutput()?.cast()?;
+            let desc = output.GetDesc1()?;
+            if desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                return Ok(false);
+            }
+            swap_chain.ResizeBuffers(buffers(), width, height, hdr10, swap_chain_flags())?;
+            let support = swap_chain.CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
+            if support & 1 == 0 {
+                return Err(windows::core::Error::new(windows::core::HRESULT(-1), "HDR10 not supported"));
+            }
+            swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
+            Ok(true)
+        })()
+    };
+    match made {
+        Ok(true) => {
+            crate::planes::set_hdr(true);
+            println!("hdr            on: HDR10 output, the game's SDR picture with its highlights lifted (LARP_HDR)");
+            Some(hdr10)
+        }
+        Ok(false) => {
+            println!("hdr            off: the monitor is not in HDR mode (Windows: Settings > Display > Use HDR)");
+            None
+        }
+        Err(e) => {
+            println!("hdr            off: {e}");
+            None
         }
     }
 }

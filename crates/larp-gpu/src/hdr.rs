@@ -1,4 +1,5 @@
-//! HDR10 presentation (`LARP_HDR=1`): queries the host display's HDR luminance
+//! The title's own HDR10 presentation (`LARP_HDR_NATIVE=1`; local change:
+//! `LARP_HDR` is HDR from the title's SDR picture, `crate::planes`): queries the host display's HDR luminance
 //! via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and configures
 //! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 //!
@@ -18,12 +19,15 @@ use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether HDR10 output was opted in via `LARP_HDR=1`.
+/// Whether the title's own HDR10 output was opted in via
+/// `LARP_HDR_NATIVE=1`. Never with `LARP_HDR` (HDR of ours, from the SDR
+/// picture): the title then stays in SDR, which that needs.
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
+        let asked = std::env::var("LARP_HDR_NATIVE").is_ok_and(|v| asked_on(&v))
+            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v));
+        asked && !crate::planes::hdr_wanted()
     })
 }
 
@@ -136,6 +140,14 @@ pub fn display_info() -> Option<[f32; 3]> {
 /// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
+    // Local change: HDR10 of ours (`crate::planes`) keeps its colour space.
+    if crate::planes::hdr() {
+        if format == DXGI_FORMAT_R10G10B10A2_UNORM {
+            // SAFETY: our swap chain.
+            let _ = unsafe { swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) };
+        }
+        return;
+    }
     let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
