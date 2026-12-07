@@ -903,6 +903,7 @@ impl Drop for ChunkDone<'_> {
 }
 
 fn next_batch(batches: &mut std::collections::VecDeque<Arc<WideBatch>>) -> Option<Arc<WideBatch>> {
+    // Advisory "fully claimed" hint: monotonic fetch_add only under-reports, never over-claims.
     while batches.front().is_some_and(|b| b.next.load(Ordering::Relaxed) >= b.slots.len()) {
         batches.pop_front();
     }
@@ -936,8 +937,8 @@ fn run_batch(batch: &WideBatch, stop_when: Option<&AtomicUsize>) -> usize {
                     batch.record_panic(panic);
                     panicked = true;
                 }
+                ran += 1;
             }
-            ran += 1;
             done.finish(1);
         }
     }
@@ -955,14 +956,24 @@ pub(crate) fn wide_behind() {
     WIDE_BEHIND.with(|b| b.set(true));
 }
 
+/// Slot in [`WIDE_POOL`] / [`wide_stats`] counting individual foreign jobs
+/// executed directly by a [`wide`] caller while waiting on its own batch.
+const WIDE_FOREIGN_JOBS: usize = 6;
+
 /// Since the last frame-rate line, of [`wide`] calls of more than one job:
-/// calls of the submitting side and their wall time (microseconds), the
-/// time those callers waited for the kept threads after their own jobs;
-/// the same for calls from behind ([`wide_behind`]); jobs of another call
-/// run by a caller.
+/// - `0..=2`: submitting-side calls, total wall microseconds, microseconds
+///   spent waiting for kept threads after the caller finished running jobs;
+/// - `3..=5`: the same for [`wide_behind`] calls (flight-landing thread);
+/// - `6` ([`WIDE_FOREIGN_JOBS`]): individual jobs (not stolen chunks or
+///   batches) from another [`wide`] call run directly by a caller while its
+///   own batch still had remaining work.
 static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// [`WIDE_POOL`], taken.
+/// Takes and resets [`WIDE_POOL`], preserving the 7-slot layout for callers:
+/// - `0..=2`: `submit_calls`, `submit_wall_us`, `submit_wait_us`
+/// - `3..=5`: `behind_calls`, `behind_wall_us`, `behind_wait_us`
+/// - `6` (`WIDE_FOREIGN_JOBS`): individual foreign jobs run on calling threads
+///   across chunk-steals (not chunk claims or batches).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn wide_stats() -> [u64; 7] {
     std::array::from_fn(|i| WIDE_POOL[i].swap(0, Ordering::Relaxed))
@@ -1041,7 +1052,8 @@ fn wide(jobs: Vec<Job>) {
         let stop = foreign.then_some(&batch.remaining);
         let ran_jobs = run_batch(&target, stop);
         if foreign && ran_jobs > 0 {
-            WIDE_POOL[6].fetch_add(ran_jobs as u64, Ordering::Relaxed);
+            // Count individual jobs executed from the foreign batch (not chunk claims).
+            WIDE_POOL[WIDE_FOREIGN_JOBS].fetch_add(ran_jobs as u64, Ordering::Relaxed);
         }
     }
     let ran = started.elapsed();
@@ -5417,6 +5429,69 @@ mod tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn next_batch_and_run_batch_drain_claimed_and_count_individual_jobs() {
+        let make_batch = |id: u64, jobs: Vec<Job>| -> Arc<WideBatch> {
+            let total = jobs.len();
+            let slots = jobs.into_iter().map(|j| std::cell::UnsafeCell::new(Some(j))).collect();
+            Arc::new(WideBatch {
+                id,
+                next: AtomicUsize::new(0),
+                remaining: AtomicUsize::new(total),
+                slots,
+                done: (Mutex::new(false), std::sync::Condvar::new()),
+                panic: Mutex::new(None),
+            })
+        };
+
+        let first_ran = Arc::new(AtomicUsize::new(0));
+        let first_jobs: Vec<Job> = (0..8)
+            .map(|_| {
+                let first_ran = first_ran.clone();
+                Box::new(move || {
+                    first_ran.fetch_add(1, Ordering::Relaxed);
+                }) as Job
+            })
+            .collect();
+        let first = make_batch(1, first_jobs);
+        first.next.store(8, Ordering::Relaxed);
+
+        let second_ran = Arc::new(AtomicUsize::new(0));
+        let stop_after_chunk = Arc::new(AtomicUsize::new(1));
+        let second_jobs: Vec<Job> = (0..32)
+            .map(|_| {
+                let second_ran = second_ran.clone();
+                let stop_after_chunk = stop_after_chunk.clone();
+                Box::new(move || {
+                    second_ran.fetch_add(1, Ordering::Relaxed);
+                    stop_after_chunk.store(0, Ordering::Release);
+                }) as Job
+            })
+            .collect();
+        let second = make_batch(2, second_jobs);
+
+        let mut batches = std::collections::VecDeque::from([first, second.clone()]);
+        let picked = next_batch(&mut batches).expect("unclaimed second batch should remain");
+        assert_eq!(picked.id, 2);
+        assert_eq!(batches.len(), 1);
+
+        // chunk_size() for 32 jobs is 2; stopping after the first chunk must count
+        // the 2 individual jobs executed rather than 1 chunk claim.
+        assert_eq!(run_batch(&picked, Some(&stop_after_chunk)), 2);
+        assert_eq!(second_ran.load(Ordering::Relaxed), 2);
+        assert_eq!(run_batch(&picked, Some(&stop_after_chunk)), 0);
+
+        // Drain the remaining 30 jobs and verify a stale advisory hit on an already-claimed
+        // batch is harmless and next_batch clears it once visible.
+        assert_eq!(run_batch(&picked, None), 30);
+        assert_eq!(second_ran.load(Ordering::Relaxed), 32);
+        assert_eq!(second.remaining.load(Ordering::Acquire), 0);
+        assert_eq!(run_batch(&second, None), 0);
+        assert_eq!(first_ran.load(Ordering::Relaxed), 0);
+        assert!(next_batch(&mut batches).is_none());
+        assert!(batches.is_empty());
     }
 }
 
