@@ -54,6 +54,11 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    // Local change (HDR): the peak, the gamma the SDR picture is decoded
+    // with, and the interface's white ([`CONSTANTS`]).
+    float peak_nits;
+    float gamma;
+    float ui_nits;
 };
 struct Corner {
     float4 at : SV_Position;
