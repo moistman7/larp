@@ -116,36 +116,84 @@ pub(crate) fn pillarboxed(output: (u32, u32)) -> bool {
     height != 0 && u64::from(width) * 9 > u64::from(height) * 16
 }
 
-/// Whether a quad, given by its corners in the interface stage, is one of
-/// the cinematic letterbox strips: as wide as the stage, touching its top
-/// or bottom edge, and at most a fifth of its height. The corners may be
-/// in the stage's 0..1 space, in its pixels or in clip space.
+/// The host topology the title's letterbox strips are drawn with: a
+/// four-vertex triangle strip.
+pub(crate) const TRIANGLE_STRIP: u32 = 5;
+
+/// Whether a draw of four vertices with `topology`, given by its corners
+/// in the interface stage, is one of the cinematic letterbox strips: a
+/// triangle strip that fills a rectangle as wide as the stage, touching
+/// its top or bottom edge, and at most a fifth of its height. The corners
+/// may be in the stage's 0..1 space, in its pixels or in clip space.
 ///
 /// The title draws these two strips over the 16:9 stage in cutscenes and
 /// behind the pause menu, to letterbox the picture to 2:1. On an output
 /// wider than 16:9 the 3D picture already carries the title's own
 /// letterbox across the whole width, so the strips, shown only in the
 /// middle, double the bars there (larpcity/larp#1266). A full-screen
-/// quad from the same program (a black screen) is not a strip.
-pub(crate) fn letterbox_strip(corners: &[(f32, f32)]) -> bool {
-    if corners.len() != 4 || corners.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+/// quad from the same program (a black screen) is not a strip, and
+/// neither is any other topology or a strip that does not fill its
+/// bounds.
+pub(crate) fn letterbox_strip(topology: u32, corners: &[(f32, f32)]) -> bool {
+    if topology != TRIANGLE_STRIP
+        || corners.len() != 4
+        || corners.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite())
+    {
         return false;
     }
-    let fold = |f: fn(f32, f32) -> f32, start: f32, pick: fn(&(f32, f32)) -> f32| {
-        corners.iter().map(pick).fold(start, f)
-    };
-    let (mut left, mut right) = (fold(f32::min, f32::MAX, |c| c.0), fold(f32::max, f32::MIN, |c| c.0));
-    let (mut top, mut bottom) = (fold(f32::min, f32::MAX, |c| c.1), fold(f32::max, f32::MIN, |c| c.1));
-    if left < -0.5 {
-        // Clip space: -1..1, y up.
-        (left, right) = ((left + 1.0) / 2.0, (right + 1.0) / 2.0);
-        (top, bottom) = ((1.0 - bottom) / 2.0, (1.0 - top) / 2.0);
-    } else if right > 1.5 {
-        // Stage pixels.
-        (left, right) = (left / 3840.0, right / 3840.0);
-        (top, bottom) = (top / 2160.0, bottom / 2160.0);
-    }
+    let min_x = corners.iter().map(|c| c.0).fold(f32::MAX, f32::min);
+    let max_x = corners.iter().map(|c| c.0).fold(f32::MIN, f32::max);
+    // Into the stage's 0..1 space, y down.
+    let stage: Vec<(f32, f32)> = corners
+        .iter()
+        .map(|&(x, y)| {
+            if min_x < -0.5 {
+                // Clip space: -1..1, y up.
+                ((x + 1.0) / 2.0, (1.0 - y) / 2.0)
+            } else if max_x > 1.5 {
+                // Stage pixels.
+                (x / 3840.0, y / 2160.0)
+            } else {
+                (x, y)
+            }
+        })
+        .collect();
+    let left = stage.iter().map(|c| c.0).fold(f32::MAX, f32::min);
+    let right = stage.iter().map(|c| c.0).fold(f32::MIN, f32::max);
+    let top = stage.iter().map(|c| c.1).fold(f32::MAX, f32::min);
+    let bottom = stage.iter().map(|c| c.1).fold(f32::MIN, f32::max);
     const EDGE: f32 = 0.002;
+    // Each vertex at a corner of the bounds: (right side, bottom side).
+    let corner = |&(x, y): &(f32, f32)| {
+        let right_side = if (x - left).abs() <= EDGE {
+            false
+        } else if (x - right).abs() <= EDGE {
+            true
+        } else {
+            return None;
+        };
+        let bottom_side = if (y - top).abs() <= EDGE {
+            false
+        } else if (y - bottom).abs() <= EDGE {
+            true
+        } else {
+            return None;
+        };
+        Some((right_side, bottom_side))
+    };
+    let Some(sides) = stage.iter().map(corner).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    // Four vertices of a strip fill their bounds when the first and the
+    // last are opposite corners, and so are the middle two.
+    let opposite = |a: (bool, bool), b: (bool, bool)| a.0 != b.0 && a.1 != b.1;
+    let fills = opposite(sides[0], sides[3])
+        && opposite(sides[1], sides[2])
+        && sides[0] != sides[1]
+        && sides[0] != sides[2];
+    if !fills {
+        return false;
+    }
     let wide = left <= EDGE && right >= 1.0 - EDGE;
     let height = bottom - top;
     let thin = height > EDGE && height <= 0.2;
@@ -155,7 +203,7 @@ pub(crate) fn letterbox_strip(corners: &[(f32, f32)]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{letterbox_strip, pillarboxed, virtual_hud_said, virtual_size};
+    use super::{TRIANGLE_STRIP, letterbox_strip, pillarboxed, virtual_hud_said, virtual_size};
 
     #[test]
     fn only_outputs_wider_than_16_9_pillarbox_the_stage() {
@@ -168,31 +216,54 @@ mod tests {
         assert!(!pillarboxed((5120, 0)));
     }
 
-    /// The 2:1 strips of a cutscene, 120 of 2160 rows each.
+    /// The 2:1 strips of a cutscene, 120 of 2160 rows each, as the title
+    /// draws them: a triangle strip, corners in the order measured in game
+    /// (top left, bottom left, top right, bottom right).
     #[test]
     fn the_cutscene_strips_are_letterbox_strips_in_any_space() {
-        let quad = |l: f32, t: f32, r: f32, b: f32| [(l, t), (r, t), (l, b), (r, b)];
+        let strip = |l: f32, t: f32, r: f32, b: f32| [(l, t), (l, b), (r, t), (r, b)];
         let h = 120.0 / 2160.0;
-        assert!(letterbox_strip(&quad(0.0, 0.0, 1.0, h)));
-        assert!(letterbox_strip(&quad(0.0, 1.0 - h, 1.0, 1.0)));
-        assert!(letterbox_strip(&quad(0.0, 0.0, 3840.0, 120.0)));
-        assert!(letterbox_strip(&quad(0.0, 2040.0, 3840.0, 2160.0)));
+        assert!(letterbox_strip(TRIANGLE_STRIP, &strip(0.0, 0.0, 1.0, h)));
+        assert!(letterbox_strip(TRIANGLE_STRIP, &strip(0.0, 1.0 - h, 1.0, 1.0)));
+        assert!(letterbox_strip(TRIANGLE_STRIP, &strip(0.0, 0.0, 3840.0, 120.0)));
+        assert!(letterbox_strip(TRIANGLE_STRIP, &strip(0.0, 2040.0, 3840.0, 2160.0)));
         // Clip space, y up: the top strip.
-        assert!(letterbox_strip(&quad(-1.0, 1.0, 1.0, 1.0 - 2.0 * h)));
+        assert!(letterbox_strip(TRIANGLE_STRIP, &strip(-1.0, 1.0, 1.0, 1.0 - 2.0 * h)));
+        // The other strip order that fills the rectangle.
+        assert!(letterbox_strip(TRIANGLE_STRIP, &[(0.0, 0.0), (1.0, 0.0), (0.0, h), (1.0, h)]));
     }
 
     #[test]
     fn other_quads_of_the_program_are_drawn() {
-        let quad = |l: f32, t: f32, r: f32, b: f32| [(l, t), (r, t), (l, b), (r, b)];
+        let strip = |l: f32, t: f32, r: f32, b: f32| [(l, t), (l, b), (r, t), (r, b)];
+        let draw = |corners: &[(f32, f32)]| letterbox_strip(TRIANGLE_STRIP, corners);
         // A black screen, a panel, a strip in the middle, a narrow strip.
-        assert!(!letterbox_strip(&quad(0.0, 0.0, 1.0, 1.0)));
-        assert!(!letterbox_strip(&quad(0.0, 0.0, 3840.0, 2160.0)));
-        assert!(!letterbox_strip(&quad(0.1, 0.1, 0.4, 0.9)));
-        assert!(!letterbox_strip(&quad(0.0, 0.45, 1.0, 0.55)));
-        assert!(!letterbox_strip(&quad(0.0, 0.0, 0.5, 0.05)));
-        assert!(!letterbox_strip(&quad(0.0, 0.0, 1.0, 0.0)));
-        assert!(!letterbox_strip(&[(0.0, 0.0), (1.0, 0.0), (0.0, 0.05)]));
-        assert!(!letterbox_strip(&quad(0.0, 0.0, f32::NAN, 0.05)));
+        assert!(!draw(&strip(0.0, 0.0, 1.0, 1.0)));
+        assert!(!draw(&strip(0.0, 0.0, 3840.0, 2160.0)));
+        assert!(!draw(&strip(0.1, 0.1, 0.4, 0.9)));
+        assert!(!draw(&strip(0.0, 0.45, 1.0, 0.55)));
+        assert!(!draw(&strip(0.0, 0.0, 0.5, 0.05)));
+        assert!(!draw(&strip(0.0, 0.0, 1.0, 0.0)));
+        assert!(!draw(&[(0.0, 0.0), (1.0, 0.0), (0.0, 0.05)]));
+        assert!(!draw(&strip(0.0, 0.0, f32::NAN, 0.05)));
+    }
+
+    /// Four vertices with the strips' bounds, but not a strip filling them.
+    #[test]
+    fn four_vertices_that_do_not_fill_the_strip_are_drawn() {
+        let h = 120.0 / 2160.0;
+        let corners = [(0.0, 0.0), (0.0, h), (1.0, 0.0), (1.0, h)];
+        // Other topologies: a triangle list (one triangle and a vertex
+        // left over), points, lines, and the console's fans and quads.
+        for topology in [1, 2, 3, 4, 6, 19] {
+            assert!(!letterbox_strip(topology, &corners), "topology {topology}");
+        }
+        // Corners in perimeter order: the strip is a bow tie.
+        assert!(!letterbox_strip(TRIANGLE_STRIP, &[(0.0, 0.0), (1.0, 0.0), (1.0, h), (0.0, h)]));
+        // A vertex inside the bounds: two triangles that miss part of them.
+        assert!(!letterbox_strip(TRIANGLE_STRIP, &[(0.0, 0.0), (0.0, h), (0.5, 0.02), (1.0, h)]));
+        // A corner twice: one triangle.
+        assert!(!letterbox_strip(TRIANGLE_STRIP, &[(0.0, 0.0), (0.0, h), (0.0, h), (1.0, 0.0)]));
     }
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.

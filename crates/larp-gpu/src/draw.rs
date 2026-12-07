@@ -6603,26 +6603,36 @@ impl State {
             return false;
         }
         let [viewport] = self.viewports.as_slice() else { return false };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0) {
+        let rect = (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height);
+        if rect != (0.0, 0.0, 3840.0, 2160.0) {
             return false;
         }
-        let Some(target) = crate::resource::host_copy_made(self.targets[0] as This) else { return false };
+        let Some(target) = crate::resource::host_copy_made(self.targets[0] as This) else {
+            return false;
+        };
         // SAFETY: the shared host copy remains live for this query.
         let desc = unsafe { target.texture.GetDesc() };
         if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28) {
             return false;
         }
         let corners = self.quad_corners(p, first);
-        let strip = corners.as_deref().is_some_and(crate::hud_layout::letterbox_strip);
+        let strip = corners
+            .as_deref()
+            .is_some_and(|c| crate::hud_layout::letterbox_strip(self.topology, c));
         // The first few, said in the log (what was read and what was done).
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 6 {
-            let inputs: Vec<(u32, u32, u32)> =
-                p.inputs.iter().filter(|e| !e.per_instance).map(|e| (e.slot, e.offset, e.format)).collect();
+            let inputs: Vec<(u32, u32, u32)> = p
+                .inputs
+                .iter()
+                .filter(|e| !e.per_instance)
+                .map(|e| (e.slot, e.offset, e.format))
+                .collect();
             tracing::info!(
                 ?corners,
                 ?inputs,
                 first,
+                topology = self.topology,
                 left_out = strip,
                 "interface letterbox strip on a wide output (larpcity/larp#1266)"
             );
