@@ -164,6 +164,29 @@ pub fn ask_exposure(ev: f64) {
     EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
+/// Local change: the game's vignette (the darkening towards the edges of its
+/// final picture pass, shaders/replace/7c649c422f6208e4.pixel.hlsl) at
+/// `scale` of its own strength, 0 (none) to 1 (the game's own, the default).
+/// Live: the pass reads it each frame (`crate::descriptor::host::LAYER_WORD`).
+pub fn ask_vignette(scale: f64) {
+    let scale = if scale.is_finite() { (scale as f32).clamp(0.0, 1.0) } else { 1.0 };
+    VIGNETTE.store(scale.to_bits(), Ordering::Relaxed);
+    crate::descriptor::host::set_layer_word((1.0 - scale).to_bits());
+}
+
+static VIGNETTE: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+/// How the vignette stands, for the F10 menu.
+pub fn vignette_status() -> String {
+    let scale = f32::from_bits(VIGNETTE.load(Ordering::Relaxed));
+    if (scale - 1.0).abs() < 1e-4 {
+        String::new()
+    } else {
+        let others = if larp_shader::emit::no_vignette() { "off in its other picture passes (LARP_NO_VIGNETTE=1)" } else { "full in its other picture passes" };
+        format!("The game's vignette at {:.0}% in its main picture pass; {others}.", scale * 100.0)
+    }
+}
+
 /// Current exposure offset in EV.
 pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))

@@ -686,7 +686,11 @@ void frag_main()
     }
     else
     {
-        float _2324 = asfloat(_1336);
+        // Local change (F10 Vignette): the darkening scaled by the layer's word, the last dword of
+        // t253 (larp-gpu descriptor/host.rs LAYER_WORD), as the bits of 1 - scale; 0, the game's own.
+        float vignette_off = asfloat(_10.Load(2097151u << 2u));
+        float vignette = isfinite(vignette_off) ? saturate(1.0f - vignette_off) : 1.0f;
+        float _2324 = asfloat(_1336) * vignette;
         precise float _146 = (-0.0f) - _1402;
         precise float _147 = (-0.0f) - _1407;
         precise float _148 = (-0.0f) - _1397;

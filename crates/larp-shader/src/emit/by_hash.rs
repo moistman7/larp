@@ -58,11 +58,88 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// `LARP_NO_VIGNETTE=1`: entries of [`CODE`]'s kind that leave out the title's vignette (the
+/// darkening toward the screen's edges); see the file. Off, they apply to no program, so no
+/// translation and no cache key changes ([`rules_for`] digests what [`code_rules`] gives).
+/// Ported from the newer public source tree (GPL-3.0-or-later), its `by_hash/no_vignette.rs`,
+/// by way of the gimzzy 3.0.0 build (local change).
+const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
+
+/// The programs of [`NO_VIGNETTE`], in its order: (name, the hash the program is known by), for
+/// the run's line ([`no_vignette_summary`]).
+const NO_VIGNETTE_NAMES: [(&str, &str); 12] = [
+    ("PS_Composite", "7c649c422f6208e4"),
+    ("PS_CompositeDM", "bfd618d6a92d6fbd"),
+    ("PS_CompositeNMB", "6318f669e4f17d65"),
+    ("PS_CompositeNMBDM", "04162eaed327d750"),
+    ("PS_CompositeNoise", "21da915f3071c7a5"),
+    ("PS_CompositeNoiseDM", "0d516ef9c316e80e"),
+    ("PS_CompositeNMBNoise", "5970ee6dbc47ec61"),
+    ("PS_CompositeNMBNoiseDM", "edc1d860ca8cdb6f"),
+    ("PS_CompositeMaskedLUTs", "be9c4e3519c1360a"),
+    ("PS_CompositeDMMaskedLUTs", "7e423c68e6346a24"),
+    ("PS_CompositeNMBMaskedLUTs", "31d25b75128c30a0"),
+    ("PS_CompositeNMBDMMaskedLUTs", "7a5b7c591df68abf"),
+];
+
+/// Per [`NO_VIGNETTE`] entry: its program was looked up this run (a cache key or a
+/// translation), and its code was patched by a translation this run (not served from the cache).
+static NO_VIGNETTE_SEEN: [std::sync::atomic::AtomicBool; 12] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 12];
+static NO_VIGNETTE_PATCHED: [std::sync::atomic::AtomicBool; 12] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 12];
+
+/// Whether `LARP_NO_VIGNETTE=1` (local change). Not a global cache switch: each listed
+/// program's own key takes the entry that applies to it ([`rules_for`]).
+pub fn no_vignette() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_NO_VIGNETTE").is_some_and(|v| v == "1"))
+}
+
+/// Notes `rule` for the run's line when it is a [`NO_VIGNETTE`] entry.
+fn note_vignette(rule: &Code, patched: bool) {
+    use std::sync::atomic::Ordering;
+    if let Some(i) = NO_VIGNETTE.iter().position(|c| std::ptr::eq(c, rule)) {
+        NO_VIGNETTE_SEEN[i].store(true, Ordering::Relaxed);
+        if patched {
+            NO_VIGNETTE_PATCHED[i].store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `LARP_NO_VIGNETTE=1`: which listed composite programs this run met (by name and hash; each
+/// "translated" when a translation this run patched it, "cached" when only its key was taken,
+/// its kept translation patched by an earlier run), and how many listed ones it never met. None
+/// with the switch off.
+pub fn no_vignette_summary() -> Option<String> {
+    use std::sync::atomic::Ordering;
+    if !no_vignette() {
+        return None;
+    }
+    let mut met = Vec::new();
+    for (i, (name, hash)) in NO_VIGNETTE_NAMES.iter().enumerate() {
+        if NO_VIGNETTE_SEEN[i].load(Ordering::Relaxed) {
+            let how = if NO_VIGNETTE_PATCHED[i].load(Ordering::Relaxed) { "translated" } else { "cached" };
+            met.push(format!("{name} {hash} ({how})"));
+        }
+    }
+    let never = NO_VIGNETTE.len() - met.len();
+    Some(format!(
+        "no vignette (LARP_NO_VIGNETTE=1): composite programs matched and patched this run {} of {}: [{}]; listed never seen {never}",
+        met.len(),
+        NO_VIGNETTE.len(),
+        met.join(", ")
+    ))
+}
+
+/// The rules of [`CODE`] (and, switched on, [`NO_VIGNETTE`]) for a program's GFX10 code as
+/// stored, on this host, in the table's order: a program may have several, each a stretch of
+/// its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let opt_in: &[Code] = if no_vignette() { NO_VIGNETTE } else { &[] };
     CODE.iter()
+        .chain(opt_in)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -72,6 +149,7 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
     for rule in rules {
+        note_vignette(rule, true);
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -463,6 +541,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // (`NativeProgram::patched_code`), on this host
     let program = super::translated_program(&c).ok();
     for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
+        note_vignette(rule, false);
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
         f.usize(*len);

@@ -109,11 +109,53 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// `LARP_NO_VIGNETTE=1`: which listed composite programs were matched and
+/// patched this run, and how many listed ones were never seen
+/// (`larp_shader::emit::no_vignette_summary`): a line when that changes
+/// (checked every 20 s) and at exit. Started at the first translation asked
+/// for, once; off: nothing.
+fn vignette_report_start() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if !larp_shader::emit::no_vignette() {
+        return;
+    }
+    tracing::info!(
+        "no vignette (LARP_NO_VIGNETTE=1): the composite pass's edge darkening is left out of 12 listed programs; \
+         a line when the matched set changes, and at exit"
+    );
+    let spawned = std::thread::Builder::new().name("larp-vignette-report".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            vignette_report_line(false);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "no vignette: the report thread was not started (line at exit only)");
+    }
+}
+
+/// The vignette line: when it changed since the last, or at exit.
+fn vignette_report_line(exit: bool) {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let Some(line) = larp_shader::emit::no_vignette_summary() else { return };
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if exit {
+        tracing::info!("{line} (at exit)");
+    } else if last.as_ref() != Some(&line) {
+        tracing::info!("{line}");
+    }
+    *last = Some(line);
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    vignette_report_start();
     match CACHE.get() {
         Some(cache) => cached(
             cache,

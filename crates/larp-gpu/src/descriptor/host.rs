@@ -520,6 +520,12 @@ impl HostHeap {
             (SINGLES, end + 1)
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        // Local change: the layer's word for replacement shaders, past every slot.
+        if let Some((_, _, table)) = &shifts
+            && slots_end <= LAYER_WORD
+        {
+            layer_word_table(table);
+        }
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
@@ -2398,6 +2404,35 @@ impl Shifts {
     fn new(card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
         Self { card, held }
+    }
+}
+
+/// Local change: the last dword of every view heap's table of shifts, which
+/// no slot reaches (a heap's slots end far below `SLOT_STRIDES_COUNT`), holds
+/// a word of the layer's for replacement shaders that read that table
+/// (`t253`): the vignette's scale (shaders/replace/7c649c422f6208e4.pixel.hlsl,
+/// `crate::planes::ask_vignette`), as the bits of `1 - scale` (a new table's
+/// zeros: the title's own vignette).
+pub(crate) const LAYER_WORD: u32 = larp_shader::emit::SLOT_STRIDES_COUNT - 1;
+static LAYER_WORD_VALUE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAYER_WORD_TABLES: Mutex<Vec<std::sync::Weak<Shifts>>> = Mutex::new(Vec::new());
+
+/// Writes [`LAYER_WORD`] of `table` as it stands and keeps it for later changes.
+fn layer_word_table(table: &std::sync::Arc<Shifts>) {
+    let mut tables = LAYER_WORD_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    tables.retain(|t| t.strong_count() > 0);
+    // SAFETY: inside the mapping (`SLOT_STRIDES_COUNT` dwords); no slot's writer touches it.
+    unsafe { table.card.add(LAYER_WORD as usize).write_volatile(LAYER_WORD_VALUE.load(std::sync::atomic::Ordering::Relaxed)) };
+    tables.push(std::sync::Arc::downgrade(table));
+}
+
+/// Sets [`LAYER_WORD`] in every view heap's table of shifts, now and in those made later.
+pub(crate) fn set_layer_word(value: u32) {
+    let tables = LAYER_WORD_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    LAYER_WORD_VALUE.store(value, std::sync::atomic::Ordering::Relaxed);
+    for table in tables.iter().filter_map(std::sync::Weak::upgrade) {
+        // SAFETY: as in [`layer_word_table`]; shaders read the dword as it is written.
+        unsafe { table.card.add(LAYER_WORD as usize).write_volatile(value) };
     }
 }
 

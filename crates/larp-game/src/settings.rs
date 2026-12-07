@@ -41,6 +41,9 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// Local change: the game's vignette at a part of its own strength
+    /// (`larp_gpu::planes::ask_vignette`): 0 none to 1 the game's.
+    Vignette,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -84,6 +87,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::Vignette => Some("100% (the game's own)"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -111,6 +115,7 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Vignette
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -500,6 +505,29 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    // Local change: the game's vignette, while it runs.
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "How dark the game's vignette makes the edges of the picture: 100% is the game's own, 0% none. Takes effect at once on the main picture pass; the game's other picture passes (depth of field, motion blur, film grain, colour grading) leave it out only with LARP_NO_VIGNETTE=1, which the launcher sets.",
+        target: Target::Vignette,
+        choices: &[
+            c("0%", 0.0),
+            c("10%", 0.1),
+            c("20%", 0.2),
+            c("30%", 0.3),
+            c("40%", 0.4),
+            c("50%", 0.5),
+            c("60%", 0.6),
+            c("70%", 0.7),
+            c("80%", 0.8),
+            c("90%", 0.9),
+            c("100%", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_VIGNETTE"),
     },
     // Local change: HDR brightness, while it runs (no variable: the launcher's
     // brightness and peak are only where these start).
