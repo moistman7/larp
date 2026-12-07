@@ -812,10 +812,15 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // (0x6ccc-0x6cec), class 0; and the other pixel's, v6 at 0x704c, either a neighbour's v5
     // (`quad_perm` copies at 0x6f5c, 0x6f64, 0x6f9c) or `min(class, 3) << 6 | value` made at
     // 0x6f94. The layer's layout takes both: v5 is shifted where it is made, so its copies are
-    // too, and the store at 0x6f94 puts the value above the class. Room for the shift: s0 at
-    // 0x6cd4 is read only by `s_and_b32 s39, exec_lo, s0` at 0x6cdc (it is written again at
-    // 0x6d4c and 0x6f40 before any other read), so the two become `s_and_b32 s39, s80, exec_lo`,
-    // the same s39 and SCC.
+    // too, and the store at 0x6f94 puts the value above the class. Room for the shift: the
+    // title's three words there are `s_and_b32 s0, s80, exec_lo` (0x6cd4, 0x87007E50),
+    // `s_mov_b32 s36, exec_lo` (0x6cd8, 0xBEA4037E) and `s_and_b32 s39, exec_lo, s0` (0x6cdc,
+    // 0x8727007E). s0's reaching definition at 0x6cdc is the first of them (nothing between
+    // writes s0, s80 or exec_lo), so s39 = exec_lo & (s80 & exec_lo) = s80 & exec_lo, and SCC,
+    // which `s_and_b32` sets to s39 != 0 and `s_mov_b32` leaves, is the same. s0 is read nowhere
+    // else before it is written again (0x6d4c on the path through 0x6cf8, 0x6f40 on the path
+    // that branches to 0x6f1c; nothing branches into 0x6cd4..0x6cf0), so the two `s_and_b32`
+    // become one, `s_and_b32 s39, s80, exec_lo`.
     Code {
         len: 32896,
         fnv: 0x342a_9848_c7dc_1377,

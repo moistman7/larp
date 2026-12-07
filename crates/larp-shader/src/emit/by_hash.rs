@@ -737,6 +737,33 @@ mod tests {
                 "v_lshl_or_b32 v6, v6, 2, v7",
             ]
         );
+        // The Checkerboard rule merges two `s_and_b32`: the title's words it replaces decode as
+        // s0 = s80 & exec_lo, s36 = exec_lo, s39 = exec_lo & s0, so s39 (and SCC, s39 != 0) is
+        // s80 & exec_lo, what the merged one computes.
+        let title: Vec<u8> = [0x8700_7E50u32, 0xBEA4_037E, 0x8727_007E, 0xBF81_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let title: Vec<String> = crate::gfx10::decode(&title).unwrap()[..3]
+            .iter()
+            .map(|i| i.text(false))
+            .collect();
+        assert_eq!(
+            title,
+            [
+                "s_and_b32 s0, s80, exec_lo",
+                "s_mov_b32 s36, exec_lo",
+                "s_and_b32 s39, exec_lo, s0",
+            ]
+        );
+        for (s80, exec) in [
+            (0u32, 0u32),
+            (u32::MAX, 0x0f0f_0f0f),
+            (0x1234_5678, 0x8765_4321),
+        ] {
+            let s0 = s80 & exec;
+            assert_eq!(exec & s0, s80 & exec);
+        }
         assert_eq!(
             text(0x40c3_10aa_bce1_82f4),
             [
