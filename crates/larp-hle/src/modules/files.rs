@@ -129,36 +129,40 @@ const LONG: usize = 248;
 /// here (`..` stops at the root).
 fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     let backslash = u16::from(b'\\');
-    let mut out = if root.starts_with(&VERBATIM) {
-        root.to_vec()
+    // Reserve room for the extended UNC prefix, one separator, and the trailing NUL.
+    let mut out = Vec::with_capacity(root.len() + tail.len() + VERBATIM.len() + 4 + 2);
+    if root.starts_with(&VERBATIM) {
+        out.extend_from_slice(root);
     } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        let mut out = VERBATIM.to_vec();
+        out.extend_from_slice(&VERBATIM);
         out.extend("UNC\\".encode_utf16());
         out.extend_from_slice(unc);
-        out
     } else {
-        [&VERBATIM[..], root].concat()
-    };
+        out.extend_from_slice(&VERBATIM);
+        out.extend_from_slice(root);
+    }
     while out.last() == Some(&backslash) {
         out.pop();
     }
+    let root_end = out.len();
     let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
         match part {
             [] => {}
             [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
+            [d, e] if [*d, *e] == [dot; 2] => {
+                if let Some(i) = out[root_end..].iter().rposition(|&c| c == backslash) {
+                    out.truncate(root_end + i);
+                }
+            }
+            _ => {
+                out.push(backslash);
+                out.extend_from_slice(part);
+            }
         }
     }
-    for part in parts {
-        out.push(backslash);
-        out.extend_from_slice(part);
-    }
-    // A bare drive root (`\\?\C:`) names the raw volume device on Windows;
-    // keep the trailing separator so it names the root directory (`\\?\C:\`).
-    if out.last() == Some(&u16::from(b':')) {
+    // A volume root is a directory only with a final backslash.
+    if out.len() == root_end || tail.last().is_some_and(|c| SEPARATORS.contains(c)) {
         out.push(backslash);
     }
     out
@@ -168,7 +172,10 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
 /// UTF-16 host path.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
     let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
-    if is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
+    if is_verbatim
+        || root.starts_with(&VERBATIM)
+        || root.len() + usize::from(needs_sep) + tail.len() >= LONG
+    {
         let mut out = verbatim(root, tail);
         out.push(0);
         return out;
@@ -934,6 +941,29 @@ mod tests {
             from_zutf16(&rewrite_with_root(&root, true, &utf16(r"\..\..\escape"))),
             r"\\?\C:\Games\Title\escape"
         );
+    }
+
+    #[test]
+    fn short_dos_paths_are_normalized_for_verbatim_host_roots() {
+        for root in [
+            r"\\?\C:\Games\Title",
+            r"\\?\UNC\server\share\Title",
+            r"\\?\Volume{12345678-0000-0000-0000-000000000000}",
+        ] {
+            let host = utf16(root);
+            for (tail, expected) in [
+                ("/data/map.bin", r"\data\map.bin"),
+                (r"\data\.\map.bin", r"\data\map.bin"),
+                ("/data/", r"\data\"),
+                ("map.bin", r"\map.bin"),
+                (r"\data\file.bin:", r"\data\file.bin:"),
+                (r"\data\..", r"\"),
+                ("", r"\"),
+            ] {
+                let path = rewrite_with_root(&host, false, &utf16(tail));
+                assert_eq!(from_zutf16(&path), format!("{root}{expected}"));
+            }
+        }
     }
 
     #[test]
