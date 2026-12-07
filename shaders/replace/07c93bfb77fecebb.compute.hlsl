@@ -23,8 +23,8 @@
 // Departure from the console code (issue #2806): the shadow-mask atlas byte is the layer's layout,
 // round(63 sqrt(v)) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
-// console's layout breaks into blocks. The other replacements of the same atlas and its one translated writer
-// (e6ac855a4cddb16d, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
+// (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
 #include "view_heap_layout.hlsli"
 
 static uint _15973;
