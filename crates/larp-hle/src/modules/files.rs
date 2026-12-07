@@ -869,7 +869,25 @@ mod tests {
 
     fn from_zutf16(w: &[u16]) -> String {
         assert_eq!(w.last(), Some(&0), "translated path must be NUL-terminated");
+        assert!(!w[..w.len() - 1].contains(&0), "translated path must hold exactly one NUL, at the end");
         String::from_utf16_lossy(&w[..w.len() - 1])
+    }
+
+    #[test]
+    fn verbatim_bare_drive_root_keeps_directory_and_file_tails_exact() {
+        // Tails as `translate` passes them: without the title's NUL.
+        let drive_root = utf16(r"C:\");
+        for (tail, expected) in [
+            ("", r"\\?\C:\"),
+            (r"\", r"\\?\C:\"),
+            (r"\data\", r"\\?\C:\data\"),
+            ("/data/", r"\\?\C:\data\"),
+            (r"\data\map.bin", r"\\?\C:\data\map.bin"),
+        ] {
+            let mut want = utf16(expected);
+            want.push(0);
+            assert_eq!(rewrite_with_root(&drive_root, true, &utf16(tail)), want, "tail {tail:?}");
+        }
     }
 
     #[test]
