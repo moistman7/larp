@@ -37,7 +37,7 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -545,8 +545,16 @@ pub(crate) fn record(
     unsafe {
         host.device.CreateShaderResourceView(plane, Some(&view(viewed)), cpu(0));
         crate::shows::wrote(cpu(0), Some(plane), "as a pass's view of a plane");
-        // Local change (HDR): the gain copy, a null view without one.
-        let gain = if lifted { held(&GAIN).as_ref().filter(|g| g.readable).map(|g| g.texture.clone()) } else { None };
+        // Local change (HDR): the gain copy, a null view without one. A copy
+        // the final pass has not refreshed lately (it did not run: an
+        // ability's screen overlay, a cutscene or a menu has the title draw
+        // its picture another way) is no gain either; else its highlights
+        // stay where they were, lifted over whatever is drawn there now.
+        let gain = if lifted && gain_fresh() {
+            held(&GAIN).as_ref().filter(|g| g.readable).map(|g| g.texture.clone())
+        } else {
+            None
+        };
         host.device.CreateShaderResourceView(gain.as_ref(), Some(&view(DXGI_FORMAT_R10G10B10A2_UNORM)), cpu(1));
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
@@ -620,6 +628,35 @@ struct GainCopy {
 static GAIN: Mutex<Option<GainCopy>> = Mutex::new(None);
 /// Copies replaced at a change of size: kept, a list in flight may name them.
 static GAIN_OLD: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+/// The title frame last presented ([`presenting`]), and the one that was
+/// current when the gain copy was last refreshed ([`keep_gain`]).
+static PRESENTING: AtomicU64 = AtomicU64::new(0);
+static GAIN_KEPT_AT: AtomicU64 = AtomicU64::new(0);
+/// How many title frames the gain copy may lag its present by: the title
+/// records a frame's final pass up to a frame or two ahead of presenting it.
+const GAIN_FRESH_FRAMES: u64 = 3;
+
+/// Says the title's frame `frame` is being presented (`Host::present`).
+pub(crate) fn presenting(frame: u64) {
+    PRESENTING.store(frame, Ordering::Relaxed);
+}
+
+/// Whether the gain copy was refreshed in the last few frames; says once
+/// each time it goes stale.
+fn gain_fresh() -> bool {
+    static STALE: AtomicBool = AtomicBool::new(false);
+    let now = PRESENTING.load(Ordering::Relaxed);
+    let fresh = now.saturating_sub(GAIN_KEPT_AT.load(Ordering::Relaxed)) <= GAIN_FRESH_FRAMES;
+    if STALE.swap(!fresh, Ordering::Relaxed) == fresh {
+        if fresh {
+            tracing::debug!(frame = now, "HDR: the final picture pass runs again; highlights lifted again");
+        } else {
+            tracing::debug!(frame = now, "HDR: the final picture pass did not run lately; no highlight lift until it does");
+        }
+    }
+    fresh
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -695,6 +732,7 @@ pub(crate) fn keep_gain(list: &ID3D12GraphicsCommandList, target: &ID3D12Resourc
         )]);
     }
     g.readable = true;
+    GAIN_KEPT_AT.store(PRESENTING.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 /// Local change (HDR10 window): an SDR colour (linear, 0 to 1, Rec. 709) at
