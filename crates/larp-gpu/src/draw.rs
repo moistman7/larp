@@ -6430,6 +6430,9 @@ impl State {
         if self.masked_out() {
             return;
         }
+        if self.letterbox_strip(vertices, instances, first) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::hudless::wanted() {
@@ -6575,6 +6578,87 @@ impl State {
             self.hud_radar_group = 2;
         }
         crate::hud_layout::viewport(*viewport, minimap || radar_group)
+    }
+
+    /// Whether this draw is one of the title's cinematic letterbox strips
+    /// over the interface stage on an output wider than 16:9, which is
+    /// then left out (`crate::hud_layout::letterbox_strip`): the 3D
+    /// picture already has its letterbox across the whole width, and the
+    /// strips would add a second, deeper pair of bars in the middle 16:9.
+    fn letterbox_strip(&self, vertices: u32, instances: u32, first: u32) -> bool {
+        // Cheapest first: a quad, on a wide output, into one target.
+        if vertices != 4 || instances != 1 || self.targets.len() != 1 {
+            return false;
+        }
+        let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return false };
+        if !crate::hud_layout::pillarboxed(output) {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return false };
+        // The strips' program: a vertex stage reading the quad's corners
+        // and a pixel stage writing black, nothing bound.
+        if !p.stages.iter().any(|s| s.shader.hash == "ca5fa787aecf4e22")
+            || !p.stages.iter().any(|s| s.shader.hash == "1092022f53279ee7")
+        {
+            return false;
+        }
+        let [viewport] = self.viewports.as_slice() else { return false };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0) {
+            return false;
+        }
+        let Some(target) = crate::resource::host_copy_made(self.targets[0] as This) else { return false };
+        // SAFETY: the shared host copy remains live for this query.
+        let desc = unsafe { target.texture.GetDesc() };
+        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28) {
+            return false;
+        }
+        let corners = self.quad_corners(p, first);
+        let strip = corners.as_deref().is_some_and(crate::hud_layout::letterbox_strip);
+        // The first few, said in the log (what was read and what was done).
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 6 {
+            let inputs: Vec<(u32, u32, u32)> =
+                p.inputs.iter().filter(|e| !e.per_instance).map(|e| (e.slot, e.offset, e.format)).collect();
+            tracing::info!(
+                ?corners,
+                ?inputs,
+                first,
+                left_out = strip,
+                "interface letterbox strip on a wide output (larpcity/larp#1266)"
+            );
+        }
+        strip
+    }
+
+    /// The (x, y) of the first input element of vertices `first..first + 4`,
+    /// read from title memory; `None` if the layout or a buffer does not
+    /// give them as floats.
+    fn quad_corners(&self, p: &HostPipeline, first: u32) -> Option<Vec<(f32, f32)>> {
+        let input = p.inputs.iter().filter(|e| !e.per_instance).min_by_key(|e| (e.slot, e.offset))?;
+        // R32G32B32A32, R32G32B32, R32G32 float.
+        if ![2, 6, 16].contains(&input.format) {
+            return None;
+        }
+        let view = self.vertex.get(input.slot as usize)?;
+        if view.address == 0 || view.stride == 0 {
+            return None;
+        }
+        (0..4u64)
+            .map(|i| {
+                let at = (u64::from(first) + i) * u64::from(view.stride) + u64::from(input.offset);
+                if at + 8 > u64::from(view.size) {
+                    return None;
+                }
+                let mut bytes = [0u8; 8];
+                if !crate::host::read_into((view.address + at) as *const u8, &mut bytes) {
+                    return None;
+                }
+                Some((
+                    f32::from_le_bytes(bytes[..4].try_into().ok()?),
+                    f32::from_le_bytes(bytes[4..].try_into().ok()?),
+                ))
+            })
+            .collect()
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {

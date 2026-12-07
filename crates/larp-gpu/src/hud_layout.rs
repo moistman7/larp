@@ -109,10 +109,91 @@ pub(crate) fn viewport(
     })
 }
 
+/// The interface stage (3840x2160, 16:9) is shown pillarboxed in the middle
+/// of an output wider than 16:9 (21:9, 32:9).
+pub(crate) fn pillarboxed(output: (u32, u32)) -> bool {
+    let (width, height) = output;
+    height != 0 && u64::from(width) * 9 > u64::from(height) * 16
+}
+
+/// Whether a quad, given by its corners in the interface stage, is one of
+/// the cinematic letterbox strips: as wide as the stage, touching its top
+/// or bottom edge, and at most a fifth of its height. The corners may be
+/// in the stage's 0..1 space, in its pixels or in clip space.
+///
+/// The title draws these two strips over the 16:9 stage in cutscenes and
+/// behind the pause menu, to letterbox the picture to 2:1. On an output
+/// wider than 16:9 the 3D picture already carries the title's own
+/// letterbox across the whole width, so the strips, shown only in the
+/// middle, double the bars there (larpcity/larp#1266). A full-screen
+/// quad from the same program (a black screen) is not a strip.
+pub(crate) fn letterbox_strip(corners: &[(f32, f32)]) -> bool {
+    if corners.len() != 4 || corners.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+        return false;
+    }
+    let fold = |f: fn(f32, f32) -> f32, start: f32, pick: fn(&(f32, f32)) -> f32| {
+        corners.iter().map(pick).fold(start, f)
+    };
+    let (mut left, mut right) = (fold(f32::min, f32::MAX, |c| c.0), fold(f32::max, f32::MIN, |c| c.0));
+    let (mut top, mut bottom) = (fold(f32::min, f32::MAX, |c| c.1), fold(f32::max, f32::MIN, |c| c.1));
+    if left < -0.5 {
+        // Clip space: -1..1, y up.
+        (left, right) = ((left + 1.0) / 2.0, (right + 1.0) / 2.0);
+        (top, bottom) = ((1.0 - bottom) / 2.0, (1.0 - top) / 2.0);
+    } else if right > 1.5 {
+        // Stage pixels.
+        (left, right) = (left / 3840.0, right / 3840.0);
+        (top, bottom) = (top / 2160.0, bottom / 2160.0);
+    }
+    const EDGE: f32 = 0.002;
+    let wide = left <= EDGE && right >= 1.0 - EDGE;
+    let height = bottom - top;
+    let thin = height > EDGE && height <= 0.2;
+    let at_edge = top <= EDGE || bottom >= 1.0 - EDGE;
+    wide && thin && at_edge
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{virtual_hud_said, virtual_size};
+    use super::{letterbox_strip, pillarboxed, virtual_hud_said, virtual_size};
+
+    #[test]
+    fn only_outputs_wider_than_16_9_pillarbox_the_stage() {
+        assert!(pillarboxed((5120, 1440)));
+        assert!(pillarboxed((3440, 1440)));
+        assert!(pillarboxed((2560, 1080)));
+        assert!(!pillarboxed((2560, 1440)));
+        assert!(!pillarboxed((3840, 2160)));
+        assert!(!pillarboxed((1920, 1200)));
+        assert!(!pillarboxed((5120, 0)));
+    }
+
+    /// The 2:1 strips of a cutscene, 120 of 2160 rows each.
+    #[test]
+    fn the_cutscene_strips_are_letterbox_strips_in_any_space() {
+        let quad = |l: f32, t: f32, r: f32, b: f32| [(l, t), (r, t), (l, b), (r, b)];
+        let h = 120.0 / 2160.0;
+        assert!(letterbox_strip(&quad(0.0, 0.0, 1.0, h)));
+        assert!(letterbox_strip(&quad(0.0, 1.0 - h, 1.0, 1.0)));
+        assert!(letterbox_strip(&quad(0.0, 0.0, 3840.0, 120.0)));
+        assert!(letterbox_strip(&quad(0.0, 2040.0, 3840.0, 2160.0)));
+        // Clip space, y up: the top strip.
+        assert!(letterbox_strip(&quad(-1.0, 1.0, 1.0, 1.0 - 2.0 * h)));
+    }
+
+    #[test]
+    fn other_quads_of_the_program_are_drawn() {
+        let quad = |l: f32, t: f32, r: f32, b: f32| [(l, t), (r, t), (l, b), (r, b)];
+        // A black screen, a panel, a strip in the middle, a narrow strip.
+        assert!(!letterbox_strip(&quad(0.0, 0.0, 1.0, 1.0)));
+        assert!(!letterbox_strip(&quad(0.0, 0.0, 3840.0, 2160.0)));
+        assert!(!letterbox_strip(&quad(0.1, 0.1, 0.4, 0.9)));
+        assert!(!letterbox_strip(&quad(0.0, 0.45, 1.0, 0.55)));
+        assert!(!letterbox_strip(&quad(0.0, 0.0, 0.5, 0.05)));
+        assert!(!letterbox_strip(&quad(0.0, 0.0, 1.0, 0.0)));
+        assert!(!letterbox_strip(&[(0.0, 0.0), (1.0, 0.0), (0.0, 0.05)]));
+        assert!(!letterbox_strip(&quad(0.0, 0.0, f32::NAN, 0.05)));
+    }
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
     #[test]
