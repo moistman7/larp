@@ -129,6 +129,7 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
+    let sampled = Instant::now();
     let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
@@ -151,7 +152,23 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        // Local change (from the gimzzy build, 525e72c): under DLSS frame
+        // generation the title's frames must come on time, or the generated
+        // ones between them show the camera's steps unevenly. Sleep short of
+        // the deadline, then spin to it: a timer's late wake-up no longer
+        // moves the frame.
+        if !origin && !wait.is_zero() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss) {
+            let deadline = sampled + wait;
+            let coarse = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_micros(400));
+            if !coarse.is_zero() {
+                std::thread::sleep(coarse);
+            }
+            while Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+        } else {
+            std::thread::sleep(wait);
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
