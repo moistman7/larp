@@ -409,8 +409,14 @@ void frag_main()
     // console computes twice with the same operands (0x424-0x4b0 and 0x8f8-0x984): once, here, where 0x26c is
     // not 0 (both uses test it). The console's two arms under EXEC (0x470 v_cmpx_gt_f32 1.0, 0x484 the other
     // lanes) are each lane's own branch.
+    // Local change (F10 Vignette): the layer's word, the last dword of t253 (larp-gpu
+    // descriptor/host.rs LAYER_WORD), as the bits of 1 - scale; 0, the game's own. It scales the
+    // vignette's strength (0x26c), so its mask's blend toward another image and its tint
+    // below, and the radial overlay's (0x22c).
+    float vignette_off = asfloat(_10.Load(2097151u << 2u));
+    float vignette = isfinite(vignette_off) ? saturate(1.0f - vignette_off) : 1.0f;
     float4 _2181 = CB4(608);
-    float _2185 = _2181.w;
+    float _2185 = _2181.w * vignette;
     uint _1336 = 0u;
     if (asuint(_2185) != 0u)
     {
@@ -686,11 +692,8 @@ void frag_main()
     }
     else
     {
-        // Local change (F10 Vignette): the darkening scaled by the layer's word, the last dword of
-        // t253 (larp-gpu descriptor/host.rs LAYER_WORD), as the bits of 1 - scale; 0, the game's own.
-        float vignette_off = asfloat(_10.Load(2097151u << 2u));
-        float vignette = isfinite(vignette_off) ? saturate(1.0f - vignette_off) : 1.0f;
-        float _2324 = asfloat(_1336) * vignette;
+        // (Local change: the strength in _1336 is already scaled by the F10 Vignette word.)
+        float _2324 = asfloat(_1336);
         precise float _146 = (-0.0f) - _1402;
         precise float _147 = (-0.0f) - _1407;
         precise float _148 = (-0.0f) - _1397;
@@ -1154,7 +1157,8 @@ void frag_main()
     uint _3446 = asuint(_3445);
     float _3447 = _3442.z;
     uint _3448 = asuint(_3447);
-    float _3449 = _3442.w;
+    // Local change (F10 Vignette): the radial overlay's strength, scaled as the vignette's.
+    float _3449 = _3442.w * vignette;
     uint _3690;
     uint _3691;
     uint _3692;

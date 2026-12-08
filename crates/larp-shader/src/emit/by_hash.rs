@@ -99,7 +99,8 @@ pub fn no_vignette() -> bool {
 /// Notes `rule` for the run's line when it is a [`NO_VIGNETTE`] entry.
 fn note_vignette(rule: &Code, patched: bool) {
     use std::sync::atomic::Ordering;
-    if let Some(i) = NO_VIGNETTE.iter().position(|c| std::ptr::eq(c, rule)) {
+    // (Twelve programs, several entries each, in the same order: entry i is program i % 12.)
+    if let Some(i) = NO_VIGNETTE.iter().position(|c| std::ptr::eq(c, rule)).map(|i| i % NO_VIGNETTE_NAMES.len()) {
         NO_VIGNETTE_SEEN[i].store(true, Ordering::Relaxed);
         if patched {
             NO_VIGNETTE_PATCHED[i].store(true, Ordering::Relaxed);
@@ -123,11 +124,11 @@ pub fn no_vignette_summary() -> Option<String> {
             met.push(format!("{name} {hash} ({how})"));
         }
     }
-    let never = NO_VIGNETTE.len() - met.len();
+    let never = NO_VIGNETTE_NAMES.len() - met.len();
     Some(format!(
         "no vignette (LARP_NO_VIGNETTE=1): composite programs matched and patched this run {} of {}: [{}]; listed never seen {never}",
         met.len(),
-        NO_VIGNETTE.len(),
+        NO_VIGNETTE_NAMES.len(),
         met.join(", ")
     ))
 }
