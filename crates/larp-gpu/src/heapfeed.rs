@@ -547,7 +547,7 @@ fn cards_own_mine<R>(f: impl FnOnce(Option<&[(usize, usize)]>) -> R) -> R {
 
 /// [`written`] through this thread's shard, the heap made: false when the
 /// shards are off (the caller goes the feed's way).
-fn written_sharded(address: usize, end: usize, len: usize, event: Event) -> bool {
+fn written_sharded(address: usize, end: usize, event: Event) -> bool {
     let shards = shards();
     if shards.is_empty() {
         return false;
@@ -597,7 +597,22 @@ fn written_sharded(address: usize, end: usize, len: usize, event: Event) -> bool
                     Ok(Piece { buffer, offset, data, arena }) => {
                         let generation = GENERATION.load(Ordering::Relaxed) & 1;
                         writing[generation].fetch_add(1, Ordering::AcqRel);
-                        s.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at: (a - start) as u64, len: (b - a) as u64, pieces: 1 });
+                        let (at, len) = ((a - start) as u64, (b - a) as u64);
+                        // Merged into this shard's last copy as `Feed::push_queued` merges: only
+                        // when no copy anywhere was numbered since it, so the order holds. A copy
+                        // still in this queue was queued in this generation (a submission takes
+                        // the queue and moves the generation with this lock held).
+                        if let Some(prev) = s.queued.last_mut()
+                            && prev.seq + 1 == SEQ.load(Ordering::Relaxed)
+                            && prev.buffer == buffer
+                            && let Some(merged) =
+                                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+                        {
+                            prev.len = merged;
+                            prev.pieces += 1;
+                        } else {
+                            s.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at, len, pieces: 1 });
+                        }
                         pending[n] = Some(Pending { src: a, dst: data, len: b - a, writer: &writing[generation] });
                         n += 1;
                         i += 1;
@@ -633,7 +648,6 @@ fn written_sharded(address: usize, end: usize, len: usize, event: Event) -> bool
             }
         }
     }
-    let _ = len;
     true
 }
 
@@ -967,7 +981,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
-    if written_sharded(address, end, len, event) {
+    if written_sharded(address, end, event) {
         return;
     }
     // Where the bytes not yet queued begin, and upload memory made for the
@@ -2119,9 +2133,16 @@ fn take_queued_pieces<T>(
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    // Nothing queued since the last take: no lock, as before the shards. Every queue sets this
+    // under its own lock after it queues, so one queued before this is seen.
+    if !QUEUED.load(Ordering::Acquire) {
+        return None;
+    }
     let generation;
     let (queued, buffer) = {
         let mut feed = feed();
+        // Before anything is taken: no heap, nothing was queued for one.
+        let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
         QUEUED.store(false, Ordering::Release);
         let mut queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
@@ -2129,8 +2150,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         // (the feed's lock held as well: no announcement of either way is
         // between its count and its queueing).
         generation = take_all(number, &mut queued);
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        (queued, buffer)
     };
     writers_done(generation);
     if queued.is_empty() {
@@ -2147,9 +2167,14 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
+    if !QUEUED.load(Ordering::Acquire) {
+        return;
+    }
     let generation;
     let (queued, buffer) = {
         let mut feed = feed();
+        let Some(heap) = &feed.heap else { return };
+        let buffer = heap.shadow.buffer.clone();
         QUEUED.store(false, Ordering::Release);
         let mut queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
@@ -2157,8 +2182,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         // (the feed's lock held as well: no announcement of either way is
         // between its count and its queueing).
         generation = take_all(number, &mut queued);
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        (queued, buffer)
     };
     writers_done(generation);
     if queued.is_empty() {
@@ -2630,5 +2654,75 @@ mod tests {
             let last = copies.iter().filter(|c| (c.at..c.at + c.len).contains(&byte)).max_by_key(|c| c.seq);
             assert_eq!(got, last.map_or(0, |c| c.value), "byte {byte}");
         }
+    }
+
+    /// `written_sharded`'s protocol run by threads against a submitter, with plain memory where the
+    /// upload buffers are (those need a device): a writer counts itself in the generation under its
+    /// shard's lock, queues, and takes the bytes with the lock let go (`Pending::take`); the
+    /// submitter takes every queue with all shards held, moving the generation on, then waits in
+    /// `writers_done`. Every copy taken must have all of its bytes when `writers_done` returns.
+    #[test]
+    fn every_copy_taken_has_its_bytes_once_writers_done_returns() {
+        const WRITERS: usize = 6;
+        const EACH: usize = 400;
+        const LEN: usize = 16 * 1024;
+        struct Taken {
+            dst: usize,
+            value: u8,
+        }
+        let sources: Vec<Vec<u8>> = (0..WRITERS).map(|t| vec![t as u8 + 1; LEN]).collect();
+        let mut uploads: Vec<Vec<u8>> = (0..WRITERS * EACH).map(|_| vec![0u8; LEN]).collect();
+        let dsts: Vec<usize> = uploads.iter_mut().map(|u| u.as_mut_ptr() as usize).collect();
+        let shards: Vec<Mutex<Vec<Taken>>> = (0..WRITERS).map(|_| Mutex::new(Vec::new())).collect();
+        let stop = AtomicBool::new(false);
+        let mut checked = 0usize;
+        std::thread::scope(|s| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|t| {
+                    let (shards, sources, dsts) = (&shards, &sources, &dsts);
+                    s.spawn(move || {
+                        let writing = &SHARD_WRITING[t].0;
+                        for i in 0..EACH {
+                            let dst = dsts[t * EACH + i];
+                            let pending = {
+                                let mut q = shards[t].lock().unwrap();
+                                let generation = GENERATION.load(Ordering::Relaxed) & 1;
+                                writing[generation].fetch_add(1, Ordering::AcqRel);
+                                q.push(Taken { dst, value: t as u8 + 1 });
+                                Pending { src: sources[t].as_ptr() as usize, dst: dst as *mut u8, len: LEN, writer: &writing[generation] }
+                            };
+                            pending.take();
+                        }
+                    })
+                })
+                .collect();
+            let submitter = s.spawn(|| {
+                let mut seen = 0usize;
+                while !stop.load(Ordering::Acquire) || seen < WRITERS * EACH {
+                    let (taken, generation) = {
+                        let mut held: Vec<_> = shards.iter().map(|m| m.lock().unwrap()).collect();
+                        let generation = next_generation();
+                        let taken: Vec<Taken> = held.iter_mut().flat_map(|q| std::mem::take(&mut **q)).collect();
+                        (taken, generation)
+                    };
+                    writers_done(generation);
+                    for c in &taken {
+                        // SAFETY: an upload of `LEN` bytes, kept for the test.
+                        let bytes = unsafe { std::slice::from_raw_parts(c.dst as *const u8, LEN) };
+                        assert!(bytes.iter().all(|&b| b == c.value), "a copy taken before its bytes were all written");
+                    }
+                    seen += taken.len();
+                    std::thread::yield_now();
+                }
+                seen
+            });
+            for w in writers {
+                w.join().unwrap();
+            }
+            stop.store(true, Ordering::Release);
+            checked = submitter.join().unwrap();
+        });
+        assert_eq!(checked, WRITERS * EACH);
+        drop(uploads);
     }
 }
