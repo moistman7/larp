@@ -24,10 +24,13 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// Nearer than this (metres, view depth) a point may be the player's.
-const NEAR_M: f32 = 6.0;
+const NEAR_M: f32 = 8.0;
 /// A point that moves less than this many window pixels from the frame
 /// before is carried along with the camera.
-const SLOW_PX: f32 = 12.0;
+const SLOW_PX: f32 = 20.0;
+/// The kept part reaches this many window pixels past the player's outline:
+/// the strip a fast turn uncovers there is where generated frames break up.
+const REACH_PX: f32 = 20.0;
 
 const SOURCE: &str = r#"
 Texture2D<float4> picture : register(t0);
@@ -44,6 +47,7 @@ cbuffer Params : register(b0) {
     float near_m;
     float slow_px;
     uint flags;           // 1 depth inverted, 2 an interface plane, 4 tint
+    float reach_px;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -65,6 +69,12 @@ float metres(float d) {
     // d = f (z - n) / (z (f - n)).
     return n * f / max(f - d * (f - n), 1e-9);
 }
+// A point of the player's: near the camera and carried along with it.
+bool player(float2 uv) {
+    float d = depth.Load(int3(min(int2(uv * depth_size), int2(depth_size) - 1), 0)).r;
+    float2 mv = vectors.Load(int3(min(int2(uv * vectors_size), int2(vectors_size) - 1), 0)).xy;
+    return all(isfinite(mv)) && metres(d) < near_m && length(mv * to_window_px) < slow_px;
+}
 float4 kept(Corner c) : SV_Target {
     float2 uv = saturate(c.uv);
     int2 at = int2(uv * size);
@@ -79,9 +89,19 @@ float4 kept(Corner c) : SV_Target {
         }
     }
     if (keep == 0.0 && depth_size.x > 0.0 && vectors_size.x > 0.0) {
-        float d = depth.Load(int3(min(int2(uv * depth_size), int2(depth_size) - 1), 0)).r;
-        float2 mv = vectors.Load(int3(min(int2(uv * vectors_size), int2(vectors_size) - 1), 0)).xy;
-        if (all(isfinite(mv)) && metres(d) < near_m && length(mv * to_window_px) < slow_px) keep = 1.0;
+        // The point, or one within reach of it: the player's outline and
+        // the strip around it.
+        static const float2 RING[8] = {
+            float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
+            float2(0.7071, 0.7071), float2(-0.7071, 0.7071), float2(0.7071, -0.7071), float2(-0.7071, -0.7071),
+        };
+        if (player(uv)) keep = 1.0;
+        [unroll] for (int r = 1; r <= 2 && keep == 0.0; r++) {
+            [unroll] for (int i = 0; i < 8; i++) {
+                float2 q = uv + RING[i] * (reach_px * 0.5 * r) / size;
+                if (all(q >= 0.0) && all(q <= 1.0) && player(q)) { keep = 1.0; break; }
+            }
+        }
     }
     if (keep == 0.0) return float4(0.0, 0.0, 0.0, 0.0);
     if ((flags & 4u) != 0u) colour.rgb = lerp(colour.rgb, float3(1.0, 0.0, 0.0), 0.5);
@@ -127,6 +147,7 @@ fn mode() -> Mode {
             },
             near_m = NEAR_M,
             slow_px = SLOW_PX,
+            reach_px = REACH_PX,
             "frame generation: the player and the interface kept as the real frame has them (Streamline's interface layer)"
         );
         mode
@@ -393,7 +414,7 @@ pub(crate) fn record(
         NEAR_M.to_bits(),
         SLOW_PX.to_bits(),
         flags,
-        0,
+        REACH_PX.to_bits(),
         0,
     ];
     let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % (VIEWS / EACH)) * EACH;
