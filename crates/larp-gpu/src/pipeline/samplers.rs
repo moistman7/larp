@@ -81,6 +81,14 @@ fn seeded_at(place: usize, seeded_len: usize) -> Option<&'static Words> {
     TITLE.get(place).or_else(|| place.checked_sub(TITLE.len()).and_then(|i| TITLE_ANISO16.get(i)))
 }
 
+/// Part of the name of every blob with static samplers ([`places`]), right
+/// after its tag. Bumped when a release must pass over the blobs with static
+/// samplers written before it on native Windows NVIDIA, without touching the
+/// serialized root signatures or the driver's own shader cache: those blobs'
+/// pipelines are compiled again, once, in the same order and places. The old
+/// blobs stay on disk under names no longer asked for. (larpcity/larp#2206.)
+const GENERATION: u32 = 1;
+
 /// The samplers made, by place, and their root signatures: kept, so that the
 /// driver keeps the places.
 struct Made {
@@ -143,6 +151,7 @@ fn places_in(
     mut on_new: impl FnMut(&Words),
 ) -> (Vec<u8>, bool) {
     let mut name = b"sampler places".to_vec();
+    name.extend(GENERATION.to_le_bytes());
     let mut run_own = false;
     for s in samplers {
         let w = words(s);
@@ -292,6 +301,22 @@ mod tests {
         }
     }
 
+    /// A blob written before the [`GENERATION`] was named by the tag and the
+    /// places alone: with the generation after the tag, the same samplers
+    /// name another blob, so those are passed over once.
+    #[test]
+    fn generation_passes_over_earlier_blobs() {
+        let mut made: Vec<Words> = TITLE.iter().chain(&TITLE_ANISO16).copied().collect();
+        let seeded_len = made.len();
+        for (i, w) in TITLE.iter().enumerate() {
+            let (now, _) = places_in(&mut made, seeded_len, &[sampler(w)], |_| panic!("unexpected new sampler"));
+            let before = [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat();
+            assert_ne!(now, before);
+            assert!(now.starts_with(b"sampler places"));
+            assert_eq!(&now[14..18], &GENERATION.to_le_bytes());
+        }
+    }
+
     #[test]
     fn the_titles_samplers_are_distinct() {
         let all: Vec<_> = TITLE.iter().chain(&TITLE_ANISO16).collect();
@@ -308,7 +333,7 @@ mod tests {
         // Every original TITLE sampler keeps its original 0..25 place with zero run() fallback.
         for (i, w) in TITLE.iter().enumerate() {
             let (name, run_own) = places_in(&mut made, seeded_len, &[sampler(w)], |_| panic!("unexpected new sampler"));
-            assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
+            assert_eq!(name, [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &(i as u32).to_le_bytes()].concat());
             assert!(!run_own);
         }
 
@@ -331,7 +356,7 @@ mod tests {
             assert!(!orig_run_own);
             assert!(!prom_run_own, "promoted TITLE[{i}] fell back to run()");
             assert_ne!(orig_places, prom_places, "promoted TITLE[{i}] must use a distinct place");
-            assert_eq!(prom_places.len(), 14 + 4, "no 16-byte run() suffix");
+            assert_eq!(prom_places.len(), 14 + 4 + 4, "generation, one place, no 16-byte run() suffix");
 
             let orig_blob = super::super::blobs::name("graphics", &orig_places, &[b"dxil"], "state");
             let prom_blob = super::super::blobs::name("graphics", &prom_places, &[b"dxil"], "state");
@@ -347,7 +372,7 @@ mod tests {
         let (other_places, other_run_own) = places_in(&mut made, seeded_len, &[sampler(&other)], |_| added += 1);
         assert_eq!(added, 1);
         assert!(other_run_own);
-        assert_eq!(other_places.len(), 14 + 4 + 16);
+        assert_eq!(other_places.len(), 14 + 4 + 4 + 16);
     }
 
     #[test]
@@ -361,7 +386,7 @@ mod tests {
         // Original TITLE samplers stay deterministic at 0..25 with zero run() fallback.
         for (i, w) in TITLE.iter().enumerate() {
             let (name, run_own) = places_in(&mut made, seeded_len, &[sampler(w)], |_| panic!("unexpected new sampler"));
-            assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
+            assert_eq!(name, [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &(i as u32).to_le_bytes()].concat());
             assert!(!run_own);
         }
 
@@ -372,7 +397,7 @@ mod tests {
             places_in(&mut made, seeded_len, &[sampler(&TITLE_ANISO16[0])], |_| added += 1);
         assert_eq!(added, 1);
         assert!(prom_run_own, "unprimed 16x sampler at slot 25 must carry run() suffix");
-        assert_eq!(prom_places.len(), 14 + 4 + 16);
+        assert_eq!(prom_places.len(), 14 + 4 + 4 + 16);
         assert_eq!(made.len(), TITLE.len() + 1);
     }
 
@@ -392,13 +417,13 @@ mod tests {
         let _ = take_run_own();
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[sampler(w)]);
-            assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
+            assert_eq!(name, [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &(i as u32).to_le_bytes()].concat());
             assert!(!take_run_own(), "a listed sampler's place is every run's");
         }
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
         let name = places(device, &[sampler(&other)]);
-        assert_eq!(name.len(), 14 + 4 + 16);
+        assert_eq!(name.len(), 14 + 4 + 4 + 16);
         assert!(take_run_own(), "one not listed has this run's own");
         assert!(!take_run_own(), "taken");
         assert_eq!(name, places(device, &[sampler(&other)]));
