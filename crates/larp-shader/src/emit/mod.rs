@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, no_vignette, no_vignette_summary, rules_for};
+pub use by_hash::{code_key, no_screen_gradient, no_vignette, no_vignette_summary, rules_for};
 pub mod sites;
 mod container;
 mod counted;

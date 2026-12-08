@@ -65,6 +65,19 @@ const S_NOP: u32 = 0xBF80_0000;
 /// by way of the gimzzy 3.0.0 build (local change).
 const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
 
+/// `LARP_NO_SCREEN_GRADIENT=1`: entries of [`CODE`]'s kind that leave out the title's screen
+/// gradient (the dark top and bottom edges) in the twelve composite programs and in the
+/// local-exposure grid built from the same colour; see the file. Off, they apply to no program,
+/// so no translation and no cache key changes (local change, after sov87/hdr-larp's slider).
+const NO_SCREEN_GRADIENT: &[Code] = include!("by_hash/no_screen_gradient.rs");
+
+/// Whether `LARP_NO_SCREEN_GRADIENT=1` (local change); like [`no_vignette`], each listed
+/// program's own key takes the entries that apply to it.
+pub fn no_screen_gradient() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_NO_SCREEN_GRADIENT").is_some_and(|v| v == "1"))
+}
+
 /// The programs of [`NO_VIGNETTE`], in its order: (name, the hash the program is known by), for
 /// the run's line ([`no_vignette_summary`]).
 const NO_VIGNETTE_NAMES: [(&str, &str); 12] = [
@@ -139,8 +152,10 @@ pub fn no_vignette_summary() -> Option<String> {
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let opt_in: &[Code] = if no_vignette() { NO_VIGNETTE } else { &[] };
+    let no_gradient: &[Code] = if no_screen_gradient() { NO_SCREEN_GRADIENT } else { &[] };
     CODE.iter()
         .chain(opt_in)
+        .chain(no_gradient)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -667,6 +682,19 @@ impl Feed {
 
 #[cfg(test)]
 mod tests {
+    /// Every screen-gradient entry swaps one 4-byte multiply in place, 6 in each of 13 programs.
+    #[test]
+    fn screen_gradient_entries_are_six_single_words_a_program() {
+        let mut per: std::collections::HashMap<(usize, u64), usize> = Default::default();
+        for c in NO_SCREEN_GRADIENT {
+            assert_eq!((c.to - c.from, c.words.len()), (4, 1));
+            assert!(c.to <= c.len && c.from % 4 == 0);
+            *per.entry((c.len, c.fnv)).or_default() += 1;
+        }
+        assert_eq!(per.len(), 13);
+        assert!(per.values().all(|&n| n == 6));
+    }
+
     use super::*;
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names

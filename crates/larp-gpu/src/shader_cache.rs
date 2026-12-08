@@ -119,6 +119,11 @@ fn vignette_report_start() {
     if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
+    if larp_shader::emit::no_screen_gradient() {
+        tracing::info!(
+            "no screen gradient (LARP_NO_SCREEN_GRADIENT=1): the dark top and bottom edges are left out of the 12              composite programs and the local-exposure grid (78 multiplies; 7c649c422f6208e4's replacement through the layer word)"
+        );
+    }
     if !larp_shader::emit::no_vignette() {
         return;
     }

@@ -405,6 +405,16 @@ void frag_main()
     float _1166 = ((_964 == 0.0f) || (_763 == 0.0f)) ? 0.0f : _76;
     precise float _77 = _1166 * _1142;
     float _1170 = ((_1166 == 0.0f) || (_1142 == 0.0f)) ? 0.0f : _77;
+    // Local change (LARP_NO_SCREEN_GRADIENT=1, planes.rs adds 2 to the layer word below): the
+    // screen gradient's two tints (rows 0x290..0x30c) are left out of the colour, as in the other
+    // eleven composite programs and the local-exposure grid (by_hash/no_screen_gradient.rs).
+    float layer_word = asfloat(_10.Load(2097151u << 2u));
+    if (isfinite(layer_word) && layer_word >= 1.5f)
+    {
+        _1156 = _761;
+        _1161 = _762;
+        _1170 = _763;
+    }
     // Row 0x260 (.w 0x26c: console 0x40c, 0x8d8) and the falloff from rows 0x250, 0x270 and 0x280 that the
     // console computes twice with the same operands (0x424-0x4b0 and 0x8f8-0x984): once, here, where 0x26c is
     // not 0 (both uses test it). The console's two arms under EXEC (0x470 v_cmpx_gt_f32 1.0, 0x484 the other
@@ -413,7 +423,7 @@ void frag_main()
     // descriptor/host.rs LAYER_WORD), as the bits of 1 - scale; 0, the game's own. It scales the
     // vignette's strength (0x26c), so its mask's blend toward another image and its tint
     // below, and the radial overlay's (0x22c).
-    float vignette_off = asfloat(_10.Load(2097151u << 2u));
+    float vignette_off = (isfinite(layer_word) && layer_word >= 1.5f) ? layer_word - 2.0f : layer_word;
     float vignette = isfinite(vignette_off) ? saturate(1.0f - vignette_off) : 1.0f;
     float4 _2181 = CB4(608);
     float _2185 = _2181.w * vignette;

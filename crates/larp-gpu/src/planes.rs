@@ -233,7 +233,10 @@ pub fn ask_exposure(ev: f64) {
 pub fn ask_vignette(scale: f64) {
     let scale = if scale.is_finite() { (scale as f32).clamp(0.0, 1.0) } else { 1.0 };
     VIGNETTE.store(scale.to_bits(), Ordering::Relaxed);
-    crate::descriptor::host::set_layer_word((1.0 - scale).to_bits());
+    // Local change: 2 added when LARP_NO_SCREEN_GRADIENT=1, which the pass takes off again and
+    // reads as "leave the screen gradient out" (its translated twins are patched instead).
+    let no_gradient = if larp_shader::emit::no_screen_gradient() { 2.0 } else { 0.0 };
+    crate::descriptor::host::set_layer_word((1.0 - scale + no_gradient).to_bits());
 }
 
 static VIGNETTE: AtomicU32 = AtomicU32::new(0x3f80_0000);
