@@ -19,7 +19,8 @@
 //! stays with it) and needs no other change to a list.
 //!
 //! [`Adapt`] tries each way for a [`WINDOW`] in turn, [`PAIRS`] times, then
-//! keeps the faster for [`HOLD`] and tries again. A window is scored by its
+//! keeps the faster for [`HOLD`] and tries again ([`RETRY`] after a trial
+//! that could compare too few pairs). A window is scored by its
 //! mean frame time, plus half the mean change from one frame to the next
 //! (uneven frames count against a way even when the mean is shorter), plus a
 //! quarter of how far its longest frame lies above the mean (a way that
@@ -41,6 +42,10 @@ const SETTLE: Duration = Duration::from_millis(200);
 pub(super) const PAIRS: usize = 6;
 /// How long the better way is kept before the next trial.
 pub(super) const HOLD: Duration = Duration::from_secs(60);
+/// After a trial that could compare too few pairs (menus, a loading screen),
+/// how long until the next: not [`HOLD`], which kept the title's threads for
+/// the first ~33 s in the world after every start (JokieDev on #3863, -12%).
+pub(super) const RETRY: Duration = Duration::from_secs(5);
 /// Neighbouring windows are compared only if their draws a frame are within
 /// this share of each other.
 const LIKE_DRAWS: f64 = 0.20;
@@ -217,7 +222,8 @@ impl Adapt {
                 }
                 let v = verdict(pairs);
                 self.defer = v.defer;
-                self.phase = Phase::Keeping { until: now + HOLD };
+                let next = if v.pairs * 2 < PAIRS { RETRY } else { HOLD };
+                self.phase = Phase::Keeping { until: now + next };
                 Some(v)
             }
         }
@@ -305,6 +311,21 @@ mod tests {
         let v = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 10.0 } else { 16.0 }, 120));
         assert_eq!(v[0].pairs, 0, "{v:?}");
         assert!(!v[0].defer);
+    }
+
+    #[test]
+    fn a_trial_in_the_menus_is_retried_soon_not_held() {
+        // JokieDev on #3863: the menus' trial (no usable pairs) held the
+        // title's threads for HOLD, about 33 s into the world.
+        let (mut at, mut drawn) = (Instant::now(), 0);
+        let mut a = Adapt::new(at);
+        let menus = run(&mut a, &mut at, &mut drawn, 14.0, |defer, _| (if defer { 10.0 } else { 16.0 }, 120));
+        assert_eq!(menus[0].pairs, 0, "{menus:?}");
+        // In the world, well inside HOLD: a real trial has decided already.
+        let world = run(&mut a, &mut at, &mut drawn, 20.0, |defer, _| (if defer { 25.0 } else { 33.0 }, 6000));
+        assert_eq!(world.len(), 1, "{world:?}");
+        assert!(world[0].defer && world[0].pairs == PAIRS, "{world:?}");
+        assert!(a.defer());
     }
 
     #[test]
