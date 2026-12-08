@@ -164,10 +164,13 @@ impl Split {
                 None,
                 &mut cuts,
             )?;
+            let cuts = cuts.ok_or_else(windows::core::Error::empty)?;
+            crate::hostmem::committed(crate::hostmem::Pool::HudLayers, &heap, &cuts);
+            crate::residency::set_resource(device, &cuts, crate::residency::Priority::Elevated);
             Ok(Self {
                 compute_root,
                 pipeline,
-                cuts: cuts.ok_or_else(windows::core::Error::empty)?,
+                cuts,
             })
         }
     }

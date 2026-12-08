@@ -1111,6 +1111,11 @@ mod tests {
             device.CreateRenderTargetView(&source, None, source_rtv);
             device.CreateRenderTargetView(&target, None, target_rtv);
             let pass = Pass::new(&device, true).unwrap();
+            let hud = crate::hostmem::now().pools[crate::hostmem::Pool::HudLayers as usize];
+            assert!(
+                hud[crate::hostmem::Place::Card as usize] >= 64 << 10,
+                "split cuts uncounted: {hud:?}"
+            );
             let pipeline = pass.pipeline(&device, format, true).unwrap();
             let stock = Pass::new(&device, false).unwrap();
             let stock_pipeline = stock.pipeline(&device, format, true).unwrap();

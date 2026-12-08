@@ -249,6 +249,7 @@
         "pool.fed_heap": "tas graphique",
         "pool.frame_gen": "gén. d'images",
         "pool.geometry": "géométrie",
+        "pool.hud_layers": "calques du HUD",
         "pool.ray_tracing": "ray tracing",
         "pool.read_back": "relectures",
         "pool.sharpen": "netteté",

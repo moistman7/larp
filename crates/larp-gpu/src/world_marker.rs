@@ -357,14 +357,15 @@ fn make_layer(
     overlay: &ID3D12Resource,
     desc: &D3D12_RESOURCE_DESC,
 ) -> windows::core::Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
     let mut markers: Option<ID3D12Resource> = None;
     // SAFETY: a valid description and out pointer.
     unsafe {
         host.device.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            },
+            &heap,
             D3D12_HEAP_FLAG_NONE,
             desc,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -373,6 +374,8 @@ fn make_layer(
         )?;
     }
     let markers = markers.ok_or_else(windows::core::Error::empty)?;
+    crate::hostmem::committed(crate::hostmem::Pool::HudLayers, &heap, &markers);
+    crate::residency::set_resource(&host.device, &markers, crate::residency::Priority::Critical);
     // Queue the first clear before other recorders can see the target.
     host.initialize_marker_layer(&markers)?;
     // SAFETY: a live overlay keeps its own reference to our resource.

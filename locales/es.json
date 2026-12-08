@@ -247,6 +247,7 @@
         "pool.fed_heap": "montón gráfico alimentado",
         "pool.frame_gen": "generación de fotogramas",
         "pool.geometry": "piezas de geometría",
+        "pool.hud_layers": "capas del HUD",
         "pool.ray_tracing": "trazado de rayos",
         "pool.read_back": "lecturas de vuelta",
         "pool.sharpen": "nitidez",

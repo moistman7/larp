@@ -246,6 +246,7 @@
         "pool.fed_heap": "fed graphics heap",
         "pool.frame_gen": "frame generation",
         "pool.geometry": "geometry pieces",
+        "pool.hud_layers": "HUD layers",
         "pool.ray_tracing": "ray tracing",
         "pool.read_back": "read-backs",
         "pool.sharpen": "sharpening",
