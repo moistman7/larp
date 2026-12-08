@@ -1829,7 +1829,7 @@ fn dlssg_clip_inputs() -> bool {
     *ON.get_or_init(|| {
         let clip = std::env::var("LARP_DLSSG_INPUTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("clip"));
         tracing::info!(
-            inputs = if clip { "clip-space jitter, scale to pixels, the title's transforms (as before)" } else { "as Streamline gives them" },
+            inputs = if clip { "clip-space jitter and the title's transforms (as before)" } else { "jitter in pixels, camera motion from the vectors" },
             "DLSS frame generation: jitter and motion vectors"
         );
         clip
@@ -1867,15 +1867,16 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.CameraViewToClip", to_clip.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToCameraView", from_clip.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
-    // Local change: as Streamline gives them to the same NGX feature
-    // (`ForStreamline::constants`, which it passes on as they are): the
-    // jitter in render pixels, the vectors' scale to the screen's [-1, 1]
-    // (their scale to render pixels over the render size), and camera motion
-    // left to the vectors (identity clip-to-clip; the title's transforms
-    // ghosted there). Given here before as clip-space jitter, a scale to
-    // pixels and the title's transforms, the generated frames put a turning
-    // camera's scenery off where it is and shimmered on thin edges.
-    // `LARP_DLSSG_INPUTS=clip` gives them as before.
+    // Local change: the jitter in render pixels, as the upscaler is given it
+    // (NGX's DLSS-G reads it so, as dlssg-to-fsr3 hands it on to FidelityFX's
+    // `jitterOffset` in pixels; given in clip space before, about a
+    // thousandth of that, with y turned), and camera motion left to the
+    // vectors (identity clip-to-clip, as for Streamline, where the title's
+    // transforms ghosted). The vectors' scale stays the one to render pixels
+    // (`DLSSG.MvecScale`, handed on as FidelityFX's `motionVectorScale`,
+    // which it divides by the vectors' size itself): over the render size,
+    // as tried, the vectors came to nothing and a turning camera's scenery
+    // went wrong. `LARP_DLSSG_INPUTS=clip` gives them as before.
     if dlssg_clip_inputs() {
         map.set_pointer(c"DLSSG.ClipToPrevClip", e.clip_to_earlier.as_ptr().cast());
         map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
@@ -1884,13 +1885,12 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
         map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
         map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
     } else {
-        let vectors = [inputs.vectors_size[0].max(1) as f32, inputs.vectors_size[1].max(1) as f32];
         map.set_pointer(c"DLSSG.ClipToPrevClip", identity.as_ptr().cast());
         map.set_pointer(c"DLSSG.PrevClipToClip", identity.as_ptr().cast());
         map.set_f32(c"DLSSG.JitterOffsetX", inputs.jitter[0]);
         map.set_f32(c"DLSSG.JitterOffsetY", inputs.jitter[1]);
-        map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]) / vectors[0]);
-        map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]) / vectors[1]);
+        map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
+        map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
     }
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
