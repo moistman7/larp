@@ -31,6 +31,12 @@
 
 #include "view_heap_layout.hlsli"
 
+// Every ray of this program is traced with all geometry opaque (RAY_FLAG_FORCE_OPAQUE in place of
+// FORCE_NON_OPAQUE): the hardware walk ends without a candidate given back to the program, so its candidate
+// body never runs. Non-opaque candidates walked by the program hung an RTX 4080 (DEVICE_HUNG) where the
+// programs that force opaque never did.
+uint force_opaque(uint f) { return (f & ~2u) | 1u; }
+
 static uint _11989;
 static bool _12032;
 
@@ -473,9 +479,9 @@ void comp_main()
                         if (_1159 && (0.0f <= _1082) && (_1082 < _1167) && !any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
                             uint rq1_count = 0u;
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
+                            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
                             RayDesc rq1_ray = { rq1_origin, _1082, rq1_direction, _1167 };
-                            rq1.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq1_ray);
+                            rq1.TraceRayInline(scene0, force_opaque(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES), 0xA0u, rq1_ray);
                             while (rq1.Proceed())
                             {
                                 // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
@@ -686,9 +692,9 @@ void comp_main()
                                 if ((0.0f <= _1153) && (_1153 < _4636) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                                 {
                                     uint rq2_count = 0u;
-                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
+                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
                                     RayDesc rq2_ray = { rq2_origin, _1153, rq2_direction, _4636 };
-                                    rq2.TraceRayInline(scene1, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
+                                    rq2.TraceRayInline(scene1, force_opaque(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES), 0xA0u, rq2_ray);
                                     while (rq2.Proceed())
                                     {
                                         // The walk's stop: it counts its passes (v30) and ends the lane with nothing committed when

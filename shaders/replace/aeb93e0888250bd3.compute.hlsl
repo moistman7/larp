@@ -110,6 +110,13 @@
 
 #include "view_heap_layout.hlsli"
 
+// Every ray of this program is traced with all geometry opaque (RAY_FLAG_FORCE_OPAQUE in place of
+// FORCE_NON_OPAQUE): the hardware walk ends without a candidate given back to the program, so its candidate
+// body never runs. Non-opaque candidates walked by the program hung an RTX 4080 (DEVICE_HUNG) where the
+// programs that force opaque never did.
+uint force_opaque(uint f) { return (f & ~2u) | 1u; }
+
+
 static uint _564;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -144,9 +151,9 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _66[512];
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1085;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1696;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _4389;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE> _1085;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE> _1696;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE> _4389;
 
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {
@@ -640,7 +647,7 @@ void comp_main()
                     {
                         RayDesc _6ident = {float3(_476, _478, _481), 0.0f, float3(_759, _769, _726), _1082};
                         // Site 1 (console entry 0x9a8): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                        _1085.TraceRayInline(_48, 2u, 88u, _6ident);
+                        _1085.TraceRayInline(_48, force_opaque(2u), 88u, _6ident);
                     }
                     uint _1122;
                     uint _1124;
@@ -1591,7 +1598,7 @@ void comp_main()
                             {
                                 RayDesc _7ident = {float3(_1518, _1520, _1522), 0.0f, float3(_759, _769, _726), _1695};
                                 // Site 2 (console entry 0x1a00): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1696.TraceRayInline(_48, 2u, 88u, _7ident);
+                                _1696.TraceRayInline(_48, force_opaque(2u), 88u, _7ident);
                             }
                             uint _1732;
                             uint _1734;
@@ -3789,7 +3796,7 @@ void comp_main()
                     {
                         RayDesc _8ident = {float3(_476, _478, _481), 0.0f, float3(_759, _769, _726), 10000.0f};
                         // Site 3 (console entry 0x4070): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop.
-                        _4389.TraceRayInline(_53, 2u, 255u, _8ident);
+                        _4389.TraceRayInline(_53, force_opaque(2u), 255u, _8ident);
                     }
                     uint _4423;
                     _4423 = 1176256512u;
