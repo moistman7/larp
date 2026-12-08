@@ -133,6 +133,9 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
+    /// list closed): kept until the next reset, as without the deferral.
+    unrecorded: Vec<Vec<u8>>,
 }
 
 impl Drop for Front {
@@ -158,6 +161,7 @@ impl Front {
         self.leave();
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
+        self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
         self.put(RESET, &[pipeline as u64]);
@@ -808,13 +812,16 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         return std::ptr::null_mut();
     }
     let f = front(this);
-    if f.closed || f.recording.is_none() {
-        return std::ptr::null_mut();
-    }
     let mut block = vec![0u8; len];
     let start = block.as_mut_ptr();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let place = unsafe { start.add(start.align_offset(align)) };
+    if f.closed || f.recording.is_none() {
+        // Not null: without the deferral a block is handed out whatever the
+        // list's state, and the title reads through what it is given.
+        f.unrecorded.push(block);
+        return place;
+    }
     // (Moving the vector keeps its heap block where it is.)
     let upload = Box::new(Upload(block, place as u64, size));
     f.put(UPLOAD, &[Box::into_raw(upload) as u64]);
@@ -1332,5 +1339,51 @@ mod table_lock_tests {
         assert!(!free(6) && !free(9));
         drop(rewrite);
         assert!(free(6) && free(9) && !rewriting());
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::super::*;
+
+    fn closed_list() -> Box<List> {
+        let mut list = Box::new(List {
+            object: Object::new(&NEWER_LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: None,
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            open_events: std::sync::Mutex::new(OpenEvents::default()),
+            thin: thin::Front::default(),
+        });
+        list.thin.closed = true;
+        list
+    }
+
+    /// A list closed (or never recorded) still gets a block, aligned and
+    /// kept until its next reset, as without the deferral: the title reads
+    /// through the pointer it is given.
+    #[test]
+    fn a_closed_list_still_gets_an_upload_block() {
+        let list = closed_list();
+        let this: This = (&*list as *const List).cast();
+        let place = super::allocate_upload(this, 100, 256);
+        assert!(!place.is_null());
+        assert_eq!(place as usize % 256, 0);
+        // SAFETY: 100 bytes were handed out.
+        unsafe { std::ptr::write_bytes(place, 0xab, 100) };
+        assert_eq!(list.thin.unrecorded.len(), 1);
+        assert!(list.thin.words.is_empty(), "nothing is written down on a closed list");
     }
 }
