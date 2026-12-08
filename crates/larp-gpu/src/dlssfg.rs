@@ -2764,9 +2764,23 @@ pub(crate) struct ForStreamline {
     reset: bool,
     depth_inverted: bool,
     vectors_jittered: bool,
+    /// Local change: the camera's motion from the frame before (this clip
+    /// space to that one's, and back) and its axes and place, when the
+    /// title's camera record is there for both (`LARP_DLSSG_CAMERA=identity`
+    /// leaves them out, as before).
+    camera: Option<StreamlineCamera>,
     /// Held until a later present (the copies the tags name).
     pub keep: Box<dyn std::any::Any + Send>,
 }
+
+struct StreamlineCamera {
+    clip_to_earlier: [[f32; 4]; 4],
+    earlier_to_clip: [[f32; 4]; 4],
+    axes: [[f32; 3]; 4],
+}
+
+/// Local change: the last frame's camera given to Streamline.
+static STREAMLINE_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 
 struct StreamlineProjection {
     to_clip: [[f32; 4]; 4],
@@ -2868,7 +2882,24 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         return None;
     };
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    let view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
+    let earlier = std::mem::replace(&mut *held(&STREAMLINE_EARLIER), view);
+    let camera = match (view, earlier) {
+        (Some(view), Some(earlier)) if !inputs.reset && !dlssg_identity_camera() => Some(StreamlineCamera {
+            clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
+            earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
+            axes: view.axes(),
+        }),
+        _ => None,
+    };
+    if camera.is_some() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("Streamline: DLSS Frame Generation given the title's camera motion and place");
+        }
+    }
     Some(ForStreamline {
+        camera,
         depth: inputs.copies.depth.clone(),
         vectors: inputs.copies.vectors.clone(),
         render: inputs.render,
@@ -2895,15 +2926,15 @@ impl ForStreamline {
             camera_view_to_clip: self.projection.to_clip,
             clip_to_camera_view: self.projection.from_clip,
             clip_to_lens_clip: identity,
-            clip_to_prev_clip: identity,
-            prev_clip_to_clip: identity,
+            clip_to_prev_clip: self.camera.as_ref().map_or(identity, |c| c.clip_to_earlier),
+            prev_clip_to_clip: self.camera.as_ref().map_or(identity, |c| c.earlier_to_clip),
             jitter_offset: self.jitter,
             mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
             camera_pinhole_offset: [0.0, 0.0],
-            camera_pos: [0.0, 0.0, 0.0],
-            camera_up: [0.0, 1.0, 0.0],
-            camera_right: [1.0, 0.0, 0.0],
-            camera_fwd: [0.0, 0.0, 1.0],
+            camera_pos: self.camera.as_ref().map_or([0.0, 0.0, 0.0], |c| c.axes[3]),
+            camera_up: self.camera.as_ref().map_or([0.0, 1.0, 0.0], |c| c.axes[1]),
+            camera_right: self.camera.as_ref().map_or([1.0, 0.0, 0.0], |c| c.axes[0]),
+            camera_fwd: self.camera.as_ref().map_or([0.0, 0.0, 1.0], |c| c.axes[2]),
             camera_near: self.projection.near,
             camera_far: self.projection.far,
             camera_fov: self.projection.fov,
