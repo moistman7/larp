@@ -214,7 +214,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(chunk() + 256));
+        let fresh = held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(chunk() + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         recording.handed.fetch_add(1, Release);
         let schedule = {
@@ -249,15 +249,46 @@ impl Front {
 }
 
 /// Streams' memory to use again.
-static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+static WORDS: Mutex<Pool> = Mutex::new(Pool::new());
+
+/// The most bytes of streams [`WORDS`] keeps: a stream is usually made with
+/// `chunk() + 256` words (5 KiB), so 1,024 of them are 5 MiB. Without a
+/// ceiling in bytes, 1,024 streams grown to `16 * CHUNK` words would be kept
+/// for good (48 MiB).
+const POOL_BYTES: usize = 8 << 20;
+
+/// Streams kept to use again, at most 1,024 and [`POOL_BYTES`].
+struct Pool {
+    streams: Vec<Vec<u64>>,
+    bytes: usize,
+}
+
+impl Pool {
+    const fn new() -> Self {
+        Pool { streams: Vec::new(), bytes: 0 }
+    }
+
+    fn take(&mut self) -> Option<Vec<u64>> {
+        let s = self.streams.pop()?;
+        self.bytes -= s.capacity() * 8;
+        Some(s)
+    }
+
+    /// Keeps `s` if it fits; else it is freed.
+    fn keep(&mut self, mut s: Vec<u64>) {
+        let bytes = s.capacity() * 8;
+        if self.streams.len() < 1024 && s.capacity() <= 16 * CHUNK && self.bytes + bytes <= POOL_BYTES {
+            s.clear();
+            self.bytes += bytes;
+            self.streams.push(s);
+        }
+    }
+}
 
 fn give_back(streams: Vec<Vec<u64>>) {
     let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
-            s.clear();
-            words.push(s);
-        }
+    for s in streams {
+        words.keep(s);
     }
 }
 
@@ -1275,6 +1306,49 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn the_pool_keeps_at_most_its_bytes() {
+        let mut pool = Pool::new();
+        // 1,024 streams grown to the most a stream may be kept at: 48 MiB
+        // without the ceiling.
+        for _ in 0..1024 {
+            pool.keep(Vec::with_capacity(16 * CHUNK));
+        }
+        assert!(pool.bytes <= POOL_BYTES, "{} bytes kept", pool.bytes);
+        assert_eq!(pool.bytes, pool.streams.iter().map(|s| s.capacity() * 8).sum::<usize>());
+        // Bigger than a stream is kept at: freed.
+        let before = pool.streams.len();
+        let mut pool2 = Pool::new();
+        pool2.keep(Vec::with_capacity(16 * CHUNK + 1));
+        assert!(pool2.streams.is_empty() && pool2.bytes == 0);
+        // Taking gives the bytes back, and room for another.
+        let s = pool.take().expect("a stream kept");
+        assert!(s.is_empty());
+        assert_eq!(pool.streams.len(), before - 1);
+        assert_eq!(pool.bytes, pool.streams.iter().map(|s| s.capacity() * 8).sum::<usize>());
+        pool.keep(s);
+        assert_eq!(pool.streams.len(), before);
+        assert!(pool.bytes <= POOL_BYTES);
+    }
+
+    #[test]
+    fn streams_of_the_usual_size_are_kept_as_before() {
+        let mut pool = Pool::new();
+        for _ in 0..2000 {
+            pool.keep(Vec::with_capacity(chunk() + 256));
+        }
+        // The count, not the bytes, is what stops them (5 MiB < 8 MiB).
+        assert_eq!(pool.streams.len(), 1024);
+        assert!(pool.bytes <= POOL_BYTES);
+        while pool.take().is_some() {}
+        assert_eq!(pool.bytes, 0);
+    }
+}
 
 #[cfg(test)]
 mod table_tests {
