@@ -55,6 +55,8 @@
         "look.heap.label": "NVIDIA 着色器堆",
         "look.heap.refused": "未更改：未授予管理员权限。",
         "look.heap.unknown": "未读取：没有 NVIDIA 驱动程序响应。",
+        "look.hud.needs_series_x": "无效：超宽屏 HUD 需要 Series X。",
+        "look.hud.ultrawide_only": "无效：所选分辨率 {0} 不是原生超宽屏分辨率。",
         "look.intensity.medium": "中",
         "look.intensity.strong": "强",
         "look.intensity.weak": "弱",

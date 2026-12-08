@@ -49,6 +49,8 @@
     "look.heap.label": "Shader heap NVIDIA",
     "look.heap.refused": "Не изменено: права администратора не выданы.",
     "look.heap.unknown": "Не прочитано: драйвер NVIDIA не ответил.",
+    "look.hud.needs_series_x": "Не используется: ультравайд-HUD требует Series X.",
+    "look.hud.ultrawide_only": "Не используется: выбранное разрешение {0} не является нативным ультравайд-разрешением.",
     "look.intensity.medium": "Средняя",
     "look.intensity.strong": "Сильная",
     "look.intensity.weak": "Слабая",

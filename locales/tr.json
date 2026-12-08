@@ -52,6 +52,8 @@
         "look.heap.label": "NVIDIA gölgelendirici yığını",
         "look.heap.refused": "Değiştirilmedi: yönetici izni verilmedi.",
         "look.heap.unknown": "Okunamadı: hiçbir NVIDIA sürücüsü yanıt vermedi.",
+        "look.hud.needs_series_x": "Etkisiz: ultra geniş HUD için Series X gerekir.",
+        "look.hud.ultrawide_only": "Etkisiz: seçilen çözünürlük ({0}) yerel bir ultra geniş çözünürlük değil.",
         "look.intensity.medium": "Orta",
         "look.intensity.strong": "Güçlü",
         "look.intensity.weak": "Hafif",

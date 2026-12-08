@@ -53,6 +53,8 @@
         "look.heap.label": "Memoria de shaders de NVIDIA",
         "look.heap.refused": "No se cambió: no se dieron permisos de administrador.",
         "look.heap.unknown": "No leída: ningún controlador de NVIDIA respondió.",
+        "look.hud.needs_series_x": "Sin efecto: el HUD ultrapanorámico necesita Series X.",
+        "look.hud.ultrawide_only": "Sin efecto: la resolución elegida, {0}, no es una resolución ultrapanorámica nativa.",
         "look.intensity.medium": "Media",
         "look.intensity.strong": "Fuerte",
         "look.intensity.weak": "Suave",

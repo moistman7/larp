@@ -51,6 +51,8 @@
         "look.heap.label": "Sterta shaderów NVIDIA",
         "look.heap.refused": "Nie zmieniono: nie przyznano uprawnień administratora.",
         "look.heap.unknown": "Nie odczytano: żaden sterownik NVIDIA nie odpowiedział.",
+        "look.hud.needs_series_x": "Nieużywane: HUD ultrapanoramiczny wymaga konsoli Series X.",
+        "look.hud.ultrawide_only": "Nieużywane: wybrana rozdzielczość, {0}, nie jest natywną rozdzielczością ultrapanoramiczną.",
         "look.intensity.medium": "Średnia",
         "look.intensity.strong": "Silna",
         "look.intensity.weak": "Słaba",

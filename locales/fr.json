@@ -55,6 +55,8 @@
         "look.heap.label": "Tas de shaders NVIDIA",
         "look.heap.refused": "Non modifié : droits d’administrateur refusés.",
         "look.heap.unknown": "Non lu : aucun pilote NVIDIA n’a répondu.",
+        "look.hud.needs_series_x": "Sans effet : le HUD ultralarge nécessite la Series X.",
+        "look.hud.ultrawide_only": "Sans effet : la résolution choisie, {0}, n’est pas une résolution ultralarge native.",
         "look.intensity.medium": "Moyenne",
         "look.intensity.strong": "Forte",
         "look.intensity.weak": "Faible",

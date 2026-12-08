@@ -52,6 +52,8 @@
         "look.heap.label": "NVIDIA shader heap",
         "look.heap.refused": "Not changed: Administrator rights were not given.",
         "look.heap.unknown": "Not read: no NVIDIA driver answered.",
+        "look.hud.needs_series_x": "Not used: the ultrawide HUD needs Series X.",
+        "look.hud.ultrawide_only": "Not used: the resolution chosen, {0}, is not a native ultrawide one.",
         "look.intensity.medium": "Medium",
         "look.intensity.strong": "Strong",
         "look.intensity.weak": "Weak",

@@ -204,6 +204,12 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
+/// Whether output `res` is a native ultrawide mode: the title's own display mode is set to it, and the
+/// ultrawide HUD, HUD placement and HUD scale act on it.
+pub const fn is_native_ultrawide(res: (u32, u32)) -> bool {
+    matches!(res, (3440, 1440) | (5120, 1440))
+}
+
 /// When a changed value reaches the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {

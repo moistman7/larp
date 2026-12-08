@@ -54,6 +54,8 @@
         "look.heap.label": "NVIDIA 著色器堆積",
         "look.heap.refused": "未變更：未授予系統管理員權限。",
         "look.heap.unknown": "未讀取：沒有 NVIDIA 驅動程式回應。",
+        "look.hud.needs_series_x": "無效：超寬螢幕 HUD 需要 Series X。",
+        "look.hud.ultrawide_only": "無效：所選解析度 {0} 不是原生超寬螢幕解析度。",
         "look.intensity.medium": "中",
         "look.intensity.strong": "強",
         "look.intensity.weak": "弱",

@@ -55,6 +55,8 @@
         "look.heap.label": "NVIDIA-Shader-Heap",
         "look.heap.refused": "Nicht geändert: keine Administratorrechte erteilt.",
         "look.heap.unknown": "Nicht gelesen: kein NVIDIA-Treiber antwortete.",
+        "look.hud.needs_series_x": "Ohne Wirkung: Das Ultra-Wide-HUD braucht die Series X.",
+        "look.hud.ultrawide_only": "Ohne Wirkung: Die gewählte Auflösung {0} ist keine native Ultra-Wide-Auflösung.",
         "look.intensity.medium": "Mittel",
         "look.intensity.strong": "Stark",
         "look.intensity.weak": "Schwach",

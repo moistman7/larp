@@ -52,6 +52,8 @@
         "look.heap.label": "Memoria shader NVIDIA",
         "look.heap.refused": "Non modificato: i diritti di amministratore non sono stati concessi.",
         "look.heap.unknown": "Non letto: nessun driver NVIDIA ha risposto.",
+        "look.hud.needs_series_x": "Non usato: l'HUD ultrawide richiede la Series X.",
+        "look.hud.ultrawide_only": "Non usato: la risoluzione scelta, {0}, non è una risoluzione ultrawide nativa.",
         "look.intensity.medium": "Media",
         "look.intensity.strong": "Forte",
         "look.intensity.weak": "Debole",

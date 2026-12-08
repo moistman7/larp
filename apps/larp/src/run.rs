@@ -196,7 +196,7 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        if larp_game::settings::is_native_ultrawide(res) {
             let retail_series_x = !series_s && hash.as_str() == crate::hooks::RETAIL_BUILD;
             let virtual_hud = larp_hle::modules::d3d12x::virtual_hud();
             let legacy = if virtual_hud && retail_series_x {
