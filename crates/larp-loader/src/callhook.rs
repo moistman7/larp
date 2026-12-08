@@ -21,7 +21,7 @@
 //! put the real return address in, and returns there with `rax` and xmm0
 //! as the function left them.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
@@ -141,6 +141,34 @@ fn rel32(from_end: usize, to: usize) -> Result<[u8; 4]> {
     }
 }
 
+pub unsafe fn redirect_dword_reads(
+    sites: &[usize],
+    initial: u32,
+) -> Result<&'static AtomicU32> {
+    let Some(&start) = sites.iter().min() else {
+        bail!("dword redirect requires at least one instruction");
+    };
+    let end = sites.iter().max().copied().unwrap_or(start) + 6;
+
+    let value = crate::tls::near(start, end - start)?.cast::<AtomicU32>();
+    let mut edits = Vec::with_capacity(sites.len());
+    for &site in sites {
+        let address = site + 2;
+        let original = unsafe { (address as *const [u8; 4]).read_unaligned() };
+        edits.push((address, original, rel32(site + 6, value as usize)?));
+    }
+    unsafe { value.write(AtomicU32::new(initial)) };
+    for (index, &(address, _, displacement)) in edits.iter().enumerate() {
+        if let Err(error) = unsafe { write_code(address, &displacement) } {
+            for &(previous, original, _) in &edits[..index] {
+                unsafe { write_code(previous, &original)? };
+            }
+            return Err(error);
+        }
+    }
+    Ok(unsafe { &*value })
+}
+
 /// Redirects the `call target` at `site` to a thunk that runs `before`,
 /// then `target`. Refuses (and changes nothing) unless the 5 bytes there
 /// are that call.
@@ -153,10 +181,27 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     if !is_call_to(found, site, target) {
         bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
     }
+    unsafe { redirect_call_unchecked(site, target, before) }
+}
+
+pub unsafe fn redirect_call_unchecked(site: usize, target: usize, before: Before) -> Result<()> {
     let thunk = place(site, &before_thunk(before as usize, &[], target))?;
     let mut call = vec![0xE8];
     call.extend(rel32(site + 5, thunk)?);
     // SAFETY: the caller's promise.
+    unsafe { write_code(site, &call) }
+}
+
+pub unsafe fn replace_call(site: usize, length: usize, replacement: usize) -> Result<()> {
+    if !matches!(length, 5 | 6) {
+        bail!("call replacement needs a five- or six-byte instruction");
+    }
+    let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
+    jump.extend((replacement as u64).to_le_bytes());
+    let thunk = place(site, &jump)?;
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, thunk)?);
+    call.resize(length, 0x90);
     unsafe { write_code(site, &call) }
 }
 

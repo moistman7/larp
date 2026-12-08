@@ -10,7 +10,7 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,15 @@ const ORIGIN: u32 = 0;
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
+const UNPACED: Duration = Duration::from_micros(1);
+static MENU_PROBE: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+
+pub fn install_menu_probe(probe: impl Fn() -> bool + Send + Sync + 'static) {
+    let _ = MENU_PROBE.set(Box::new(probe));
+}
+
 struct Clock {
+    gameplay_interval: Duration,
     start: Instant,
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
@@ -60,9 +68,12 @@ pub(crate) extern "system" fn set_interval(
         .map(|t| t.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
-    *clock() = Some(Clock {
+    let mut clock = clock();
+    let menu_open = clock.as_ref().is_some_and(|clock| clock.interval == UNPACED);
+    *clock = Some(Clock {
+        gameplay_interval: interval,
         start: Instant::now(),
-        interval,
+        interval: if menu_open { UNPACED } else { interval },
         first,
     });
     S_OK
@@ -96,12 +107,24 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+    let menu_open = (kind == ORIGIN)
+        .then(|| MENU_PROBE.get().map(|probe| probe()))
+        .flatten();
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
+        gameplay_interval: SIXTIETH,
         start: Instant::now(),
         interval: SIXTIETH,
         first: 0,
     });
+    if let Some(menu_open) = menu_open {
+        let interval = if menu_open { UNPACED } else { c.gameplay_interval };
+        if c.interval != interval {
+            c.first = LAST.iter().map(|last| last.load(Ordering::Relaxed)).max().unwrap_or(0);
+            c.start = Instant::now();
+            c.interval = interval;
+        }
+    }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval;
     let interval_ns = interval.as_nanos().max(1);

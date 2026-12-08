@@ -19,7 +19,7 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -250,7 +250,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
 /// table (`count` entries at `entries`).
-unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+unsafe fn hud_comp_visible(
+    base: usize, entries: u64, count: usize, hash: u32, visible_gate: u16,
+) -> bool {
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -274,8 +276,9 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
                     {
                         return false;
                     }
+                    let gate = ((comp + 0x38) as *const u16).read_unaligned();
                     if ((comp + 0x3a) as *const u8).read() != 2
-                        || ((comp + 0x38) as *const u16).read_unaligned() != 0
+                        || gate != visible_gate
                     {
                         return false;
                     }
@@ -303,6 +306,202 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
+static MAP_POI_CLOCK: std::sync::OnceLock<&'static AtomicU32> = std::sync::OnceLock::new();
+static CONTROLLER_PREVIEW_STEP: std::sync::OnceLock<&'static AtomicU32> = std::sync::OnceLock::new();
+
+static MENU_UI_DELTA_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+pub unsafe fn install_menu_pacing(base: usize) {
+    let last_menu_frame = Mutex::new(None::<std::time::Duration>);
+    larp_gpu::frame::install_menu_probe(move || {
+        let (pause_menu, submenu) = unsafe {
+            let system_paused = ((base + SYS_PAUSE) as *const u8).read_volatile() != 0;
+            hud_table(base).map_or((false, false), |(entries, count)| {
+                let menu = hud_comp_visible(base, entries, count, HUD_PAUSE_MENU, 0);
+                let submenu = !menu
+                    && system_paused
+                    && hud_comp_visible(base, entries, count, HUD_PAUSE_MENU, 1);
+                (menu, submenu)
+            })
+        };
+        let map = crate::mapmouse::is_map_active();
+        let menu_time = START.elapsed();
+        if let Some(clock) = MAP_POI_CLOCK.get() {
+            let elapsed_ms = menu_time.as_millis() as u32;
+            clock.store(elapsed_ms.wrapping_add(1).max(1), Ordering::Relaxed);
+        }
+        let menu = pause_menu || submenu || map;
+        let mut last_frame = last_menu_frame.lock().unwrap_or_else(|err| err.into_inner());
+        let previous = if menu { last_frame.replace(menu_time) } else { last_frame.take(); None };
+        let scale = previous.map_or(1.0, |last| (menu_time.saturating_sub(last).as_secs_f32() * 30.0).min(1.0));
+        if let Some(step) = CONTROLLER_PREVIEW_STEP.get() {
+            let elapsed_ms = previous.map_or(0, |last| menu_time.as_millis().saturating_sub(last.as_millis())) as u32;
+            step.store(elapsed_ms, Ordering::Relaxed);
+        }
+        MENU_UI_DELTA_SCALE.store(scale.to_bits(), Ordering::Release);
+        !submenu && (pause_menu || map)
+    });
+}
+
+const MOVIE_ADVANCE_SITE: usize = 0x0059_0cfc;
+const MOVIE_ADVANCE_SLOT: usize = 0xb0;
+const MAP_STICK_PAN_SITE: usize = 0x022d_b1c0;
+const MAP_ADD_TARGET_DELTA: usize = 0x022d_aac0;
+const MAP_TRIGGER_ZOOM_SITE: usize = 0x0232_3d47;
+const MAP_TRIGGER_ZOOM: usize = 0x022d_af90;
+static MAP_TRIGGER_ZOOM_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+const MAP_PULSE_PHASE_SITE: usize = 0x0092_c3a1;
+const MAP_PULSE_PHASE: usize = 0x0092_c3f0;
+static MAP_PULSE_PHASE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+
+extern "system" fn advance_menu_movie(movie: usize, delta: f32, catch_up: u32, capture: u8) -> f32 {
+    let advance: extern "system" fn(usize, f32, u32, u8) -> f32 = unsafe {
+        let vtable = (movie as *const usize).read();
+        std::mem::transmute(((vtable + MOVIE_ADVANCE_SLOT) as *const usize).read())
+    };
+    let scale = f32::from_bits(MENU_UI_DELTA_SCALE.load(Ordering::Acquire));
+    advance(movie, delta * scale, catch_up, capture)
+}
+
+unsafe extern "C" fn scale_map_stick_pan(regs: *mut Regs) {
+    let scale = f32::from_bits(MENU_UI_DELTA_SCALE.load(Ordering::Acquire));
+    let delta = unsafe { (*regs).rdx as *mut [f32; 4] };
+    unsafe {
+        let [x, y, z, w] = delta.read();
+        delta.write([x * scale, y * scale, z * scale, w]);
+    }
+}
+
+extern "system" fn scale_map_trigger_zoom(camera: usize, delta: f32, pivot: *const [f32; 4]) -> u8 {
+    let original: extern "system" fn(usize, f32, *const [f32; 4]) -> u8 =
+        unsafe { std::mem::transmute(MAP_TRIGGER_ZOOM_ORIGINAL.load(Ordering::Acquire)) };
+    let scale = f32::from_bits(MENU_UI_DELTA_SCALE.load(Ordering::Acquire));
+    original(camera, delta * scale, pivot)
+}
+
+extern "system" fn map_pulse_phase(game_ms: u32, period_ms: u32) -> f32 {
+    let original: extern "system" fn(u32, u32) -> f32 =
+        unsafe { std::mem::transmute(MAP_PULSE_PHASE_ORIGINAL.load(Ordering::Acquire)) };
+    let time_ms = if crate::mapmouse::is_map_active() {
+        START.elapsed().as_millis() as u32
+    } else {
+        game_ms
+    };
+    original(time_ms, period_ms)
+}
+
+const POSTFX_ELAPSED: usize = 0x005d_d340;
+const PAUSE_BACKGROUND_EFFECT: u32 = 0xf408_9660;
+static POSTFX_ELAPSED_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+struct PauseBackgroundClock {
+    instance: usize,
+    started_at: u32,
+    initial_elapsed: u32,
+    anchor: Instant,
+}
+
+static PAUSE_BACKGROUND_CLOCK: Mutex<Option<PauseBackgroundClock>> = Mutex::new(None);
+
+extern "system" fn postfx_elapsed(instance: usize) -> u32 {
+    let original: extern "system" fn(usize) -> u32 =
+        unsafe { std::mem::transmute(POSTFX_ELAPSED_ORIGINAL.load(Ordering::Acquire)) };
+    let elapsed = original(instance);
+
+    let (definition_id, started_at) = unsafe {
+        if ((instance + 0xe0) as *const u8).read() == 1 {
+            return elapsed;
+        }
+        let record = (instance as *const *const *const u32).read();
+        if record.is_null() || record.read().is_null() {
+            return elapsed;
+        }
+        (record.read().read(), ((instance + 0x14) as *const u32).read_unaligned())
+    };
+    if definition_id != PAUSE_BACKGROUND_EFFECT {
+        return elapsed;
+    }
+
+    let mut clock = PAUSE_BACKGROUND_CLOCK.lock().unwrap_or_else(|err| err.into_inner());
+    if !clock.as_ref().is_some_and(|state| state.instance == instance && state.started_at == started_at) {
+        *clock = Some(PauseBackgroundClock {
+            instance,
+            started_at,
+            initial_elapsed: elapsed,
+            anchor: Instant::now(),
+        });
+    }
+    let clock = clock.as_ref().expect("pause background clock initialized");
+    clock.initial_elapsed.wrapping_add(clock.anchor.elapsed().as_millis() as u32)
+}
+
+pub unsafe fn install_fixed_menu_update(base: usize) {
+    MAP_TRIGGER_ZOOM_ORIGINAL.store(base + MAP_TRIGGER_ZOOM, Ordering::Release);
+    MAP_PULSE_PHASE_ORIGINAL.store(base + MAP_PULSE_PHASE, Ordering::Release);
+    let target = base + POSTFX_ELAPSED;
+    let displaced = unsafe { (target as *const [u8; 6]).read_unaligned() };
+    if let Err(error) = unsafe {
+        larp_loader::detour(
+            target,
+            &displaced,
+            &[],
+            postfx_elapsed as *const () as usize,
+            &POSTFX_ELAPSED_ORIGINAL,
+        )
+    } {
+        tracing::warn!(%error, "pause background timing hook could not be installed");
+    }
+
+    match unsafe {
+        callhook::redirect_dword_reads(&[base + 0x022d_a923, base + 0x022c_9b11], 1)
+    } {
+        Ok(clock) => {
+            let _ = MAP_POI_CLOCK.set(clock);
+        }
+        Err(error) => tracing::warn!(%error, "map POI clock could not be installed"),
+    }
+
+    match unsafe {
+        callhook::redirect_dword_reads(&[base + 0x0239_040c], 0)
+    } {
+        Ok(step) => {
+            let _ = CONTROLLER_PREVIEW_STEP.set(step);
+        }
+        Err(error) => tracing::warn!(%error, "controller preview clock could not be installed"),
+    }
+    unsafe {
+        if let Err(error) = callhook::replace_call(
+            base + MOVIE_ADVANCE_SITE,
+            6,
+            advance_menu_movie as *const () as usize,
+        ) {
+            tracing::warn!(%error, "menu movie timing hook could not be installed");
+        }
+        if let Err(error) = callhook::redirect_call_unchecked(
+            base + MAP_STICK_PAN_SITE,
+            base + MAP_ADD_TARGET_DELTA,
+            scale_map_stick_pan,
+        ) {
+            tracing::warn!(%error, "map stick timing hook could not be installed");
+        }
+        if let Err(error) = callhook::replace_call(
+            base + MAP_PULSE_PHASE_SITE,
+            5,
+            map_pulse_phase as *const () as usize,
+        ) {
+            tracing::warn!(%error, "map player marker pulse timing hook could not be installed");
+        }
+        if let Err(error) = callhook::replace_call(
+            base + MAP_TRIGGER_ZOOM_SITE,
+            5,
+            scale_map_trigger_zoom as *const () as usize,
+        ) {
+            tracing::warn!(%error, "map trigger zoom timing hook could not be installed");
+        }
+    }
+}
+
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
@@ -321,12 +520,12 @@ pub fn is_radial_wheel_active() -> bool {
             return false;
         }
         if let Some((entries, count)) = hud_table(base) {
-            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU, 0)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU, 0)
             {
                 return false;
             }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT, 0);
         }
     }
     false
