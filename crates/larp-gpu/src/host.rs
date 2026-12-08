@@ -10587,6 +10587,11 @@ impl Host {
     /// reads the texture the title presents and textures of the caller's
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
+    /// Local change: the graphics queue, for [`crate::presentq`]'s waits.
+    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
+    }
+
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
@@ -16765,6 +16770,7 @@ impl Host {
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::presentq::idle();
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
@@ -16788,6 +16794,7 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::presentq::idle();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -16916,6 +16923,11 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            // Local change: the back buffer is drawn into only once the
+            // presents before it on their own queue have run.
+            if let Some(q) = crate::presentq::get() {
+                q.graphics_after_presents(&self.queues[crate::queues::GRAPHICS]);
+            }
             let flown = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
@@ -16944,7 +16956,14 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
+                let own_queue = crate::presentq::get();
+                if let Some(q) = own_queue {
+                    q.after_graphics(&self.queues[crate::queues::GRAPHICS]);
+                }
                 presented(p.swap_chain.Present(0, present_flags()));
+                if let Some(q) = own_queue {
+                    q.presented();
+                }
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -17035,20 +17054,34 @@ impl Host {
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            // Local change: not proxied, the swap chain is made on a
+            // high-priority queue of its own (`crate::presentq`).
+            let own = |factory: &IDXGIFactory2| -> windows::core::Result<IDXGISwapChain3> {
+                if let Some(q) = crate::presentq::for_swap_chain(&self.device) {
+                    match factory.CreateSwapChainForHwnd(&q.queue, hwnd, &desc, None, None) {
+                        Ok(s) => {
+                            crate::presentq::set_in_use(true);
+                            return s.cast::<IDXGISwapChain3>();
+                        }
+                        Err(e) => tracing::warn!(error = %e, "presents: no swap chain on their own queue; on the graphics queue"),
+                    }
+                }
+                crate::presentq::set_in_use(false);
+                factory
+                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()
+            };
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
+                    crate::presentq::set_in_use(false);
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
                 }
                 Some(Err(e)) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                    own(&factory)?
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                None => own(&factory)?,
             };
             // Local change (HDR): with `LARP_HDR` on and the window's monitor in
             // HDR mode, the buffers are made HDR10 (`crate::planes` lifts the

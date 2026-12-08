@@ -1263,6 +1263,13 @@ struct Presenting {
     /// Local change (HDR): our copy of the motion vectors of the frame the
     /// generated pictures waiting lead up to ([`Motion`]).
     motion: Option<Motion>,
+    /// Local change: the lists that show our pictures, when the window's
+    /// presents are on a queue of their own (`crate::presentq`): their fence,
+    /// its value last signalled, the lists and what they name.
+    show_fence: ID3D12Fence,
+    show_sent: u64,
+    show_lists: Vec<OwnList>,
+    show_retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
 }
 
 /// Local change (HDR): a frame's motion vectors kept for its generated
@@ -1313,6 +1320,8 @@ impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        // SAFETY: plain object creation.
+        let show_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
@@ -1332,6 +1341,10 @@ impl Presenting {
             failures: 0,
             anchor: None,
             motion: None,
+            show_fence,
+            show_sent: 0,
+            show_lists: Vec::new(),
+            show_retiring: Vec::new(),
         })
     }
 
@@ -1358,6 +1371,45 @@ impl Presenting {
         &mut self,
         host: &Host,
         name: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
+        self.run_on(host, name, None, record)
+    }
+
+    /// [`run`](Self::run), or with `own` on the window's present queue
+    /// (local change, `crate::presentq`): there behind what our lists on the
+    /// graphics queue made, on lists and a fence of the show lane.
+    fn run_on(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        own: Option<&'static crate::presentq::PresentQueue>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
+        if own.is_some() {
+            std::mem::swap(&mut self.lists, &mut self.show_lists);
+            std::mem::swap(&mut self.fence, &mut self.show_fence);
+            std::mem::swap(&mut self.sent, &mut self.show_sent);
+            std::mem::swap(&mut self.retiring, &mut self.show_retiring);
+        }
+        let ran = self.run_lane(host, name, own, record);
+        if own.is_some() {
+            std::mem::swap(&mut self.lists, &mut self.show_lists);
+            std::mem::swap(&mut self.fence, &mut self.show_fence);
+            std::mem::swap(&mut self.sent, &mut self.show_sent);
+            std::mem::swap(&mut self.retiring, &mut self.show_retiring);
+        }
+        ran
+    }
+
+    /// With the lane's lists, fence and value in `lists`, `fence`, `sent`
+    /// (the show lane's swapped in by [`run_on`](Self::run_on), whose
+    /// graphics fence and value are then in `show_fence`, `show_sent`).
+    fn run_lane(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        own: Option<&'static crate::presentq::PresentQueue>,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
         // SAFETY: our fence.
@@ -1395,6 +1447,8 @@ impl Presenting {
                 }
             }
         };
+        let (fence, sent) = (&self.fence, self.sent);
+        let queue = own.map(|q| (q, &self.show_fence, self.show_sent));
         let own = &mut self.lists[index];
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
@@ -1406,7 +1460,14 @@ impl Presenting {
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                match queue {
+                    None => host.run_own(&own.list, fence, sent + 1),
+                    Some((q, graphics_fence, graphics_sent)) => {
+                        q.queue.Wait(graphics_fence, graphics_sent)?;
+                        q.queue.ExecuteCommandLists(&[Some(own.list.cast()?)]);
+                        q.queue.Signal(fence, sent + 1)
+                    }
+                }
             })()
         };
         match ran {
@@ -1471,7 +1532,9 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, CARD_SHOWN, |list, _| {
+        // Local change: on the window's present queue, if it has one.
+        let own = crate::presentq::get();
+        let ran = self.run_on(host, CARD_SHOWN, own, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1527,10 +1590,17 @@ impl Presenting {
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
+            if own.is_some() {
+                self.show_retiring.push((self.show_sent, Box::new(panel)));
+            } else {
+                self.retire(Box::new(panel));
+            }
         }
         if ran {
             self.present();
+            if let Some(q) = own {
+                q.presented();
+            }
         }
     }
 
@@ -1566,6 +1636,10 @@ impl Presenting {
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        // SAFETY: our fence.
+        while unsafe { self.show_fence.GetCompletedValue() } < self.show_sent && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -2224,6 +2298,11 @@ pub(crate) fn present(
         m.current = false;
     }
     let motion = if crate::planes::hdr() { p.motion_texture(&inputs.copies.vectors) } else { None };
+    // Local change: our pictures and the back buffers are written again only
+    // once the presents before on their own queue have run (`crate::presentq`).
+    if let Some(q) = crate::presentq::get() {
+        q.graphics_after_presents(host.graphics_queue());
+    }
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
