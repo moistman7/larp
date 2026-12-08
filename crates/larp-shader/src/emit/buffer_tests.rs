@@ -344,6 +344,7 @@ mod gpu {
 
         let _lowering = enter_lowering(Lowering {
             uint_buffer: Some((4, 480)),
+            layer_scaled: &[],
             ..Lowering::default()
         });
         for (dword, format, ty) in [(480, 0x105, "i32"), (484, 0x409, "f32")] {

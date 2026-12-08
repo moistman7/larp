@@ -545,7 +545,10 @@ fn emit_forms(
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
-    let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let mut lowering = by_hash::lowering(c);
+    // (local change: F10 Vignette's strengths, by the program's code as stored)
+    lowering.layer_scaled = by_hash::layer_scaled(&native.code);
+    let _lowering = by_hash::enter_lowering(lowering);
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.

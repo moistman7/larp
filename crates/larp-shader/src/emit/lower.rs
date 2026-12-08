@@ -4934,6 +4934,33 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Local change (F10 Vignette, `by_hash::LAYER_SCALED`): a listed scalar load's SGPR as
+    /// loaded times the slider's scale, read live from the last dword of the table of view
+    /// shifts (`t253`): its bits are `1 - scale` (0 the game's own), plus 2 with
+    /// `LARP_NO_SCREEN_GRADIENT=1` (larp-gpu planes.rs `ask_vignette`).
+    fn layer_scale(&mut self, inst: &Inst) {
+        let scaled = super::by_hash::current_lowering().layer_scaled;
+        let at = inst.machine.offset;
+        let Some(&(_, sgpr)) = scaled.iter().find(|e| e.0 == at) else { return };
+        let Some(new) = inst.write(Reg::S(sgpr)) else { return };
+        let Some(&Val::I32(x)) = self.vals.get(&new) else { return };
+        let c = self.cur;
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let word = self.shift_at(last);
+        let off = self.as_float(word);
+        let (k15, k2, one, zero) = (self.s.m.f32(1.5f32.to_bits()), self.s.m.f32(2.0f32.to_bits()), self.s.m.f32(1.0f32.to_bits()), self.s.m.f32(0));
+        let flagged = self.s.m.cmp(c, pred::OGE, off, k15);
+        let less = self.s.m.bin(c, Bin::Sub, off, k2);
+        let off = self.s.m.select(c, flagged, less, off);
+        let scale = self.s.m.bin(c, Bin::Sub, one, off);
+        let scale = self.max_min(true, scale, zero);
+        let scale = self.max_min(false, scale, one);
+        let f = self.as_float(x);
+        let f = self.s.m.bin(c, Bin::Mul, f, scale);
+        let y = self.as_int(f);
+        self.vals.insert(new, Val::I32(y));
+    }
+
     fn as_float(&mut self, x: V) -> V {
         self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32)
     }
@@ -7631,7 +7658,7 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
-            Fields::Smem { .. } => self.smem(inst, (b, i)),
+            Fields::Smem { .. } => self.smem(inst, (b, i)).map(|()| self.layer_scale(inst)),
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
             Fields::Valu(_) => self.valu(inst, b, i),
             Fields::Vintrp { .. } => self.interp(inst, (b, i)),

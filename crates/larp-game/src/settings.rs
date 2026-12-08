@@ -543,7 +543,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "vignette",
         page: Page::Picture,
         label: "Vignette",
-        about: "How dark the game's vignette makes the edges of the picture: 100% is the game's own, 0% none. Takes effect at once on the main picture pass; the game's other picture passes (depth of field, motion blur, film grain, colour grading) leave it out only with LARP_NO_VIGNETTE=1, which the launcher sets.",
+        about: "How dark the game's vignette makes the edges of the picture: 100% is the game's own, 0% none. Takes effect at once in all 12 of the game's final picture passes and in the local-exposure grid built from the same picture. LARP_NO_VIGNETTE=1 turns it off in all of them whatever this says.",
         target: Target::Vignette,
         choices: &[
             c("0%", 0.0),

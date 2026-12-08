@@ -75,6 +75,50 @@ const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
 const NO_VIGNETTE_GRID: &[Code] =
     &[Code { len: 2816, fnv: 0x7ebe_ae6e_3b6b_3fc3, from: 0x15c, to: 0x160, every_host: true, words: &[0xBF07_8080] }];
 
+/// Local change (F10 Vignette): the scalar loads of the vignette's strengths, each scaled as it
+/// is loaded by the slider's value that the host keeps in the last dword of the table of view
+/// shifts (`t253`, larp-gpu descriptor/host.rs `LAYER_WORD`; read live, so a change of the
+/// slider needs no translation). By the program's code as stored (length, FNV-1a): (the
+/// load's byte offset in the code, the SGPR loaded). The twelve composite programs' mask
+/// strength (0x26c, loaded twice) and radial overlay's (0x22c), as the replacement of
+/// 7c649c422f6208e4 scales them, and CS_ComputeLuminanceBilateralGrid's (fd055897; 0x2c, the
+/// strength its local-exposure colour is blended by), so the grid follows the picture. At 0
+/// each takes the title's own path with a strength of 0 (`LARP_NO_VIGNETTE=1`'s).
+const LAYER_SCALED: &[(usize, u64, &[(usize, u8)])] = &[
+    // PS_Composite: 0x40c s11 <- 0x26c, 0x8d8 s11 <- 0x26c, 0x11f8 s27 <- 0x22c.
+    (5888, 0x87a3_6d85_8d6f_0e95, &[(0x40c, 11), (0x8d8, 11), (0x11f8, 27)]),
+    // PS_CompositeNMB: 0x458 s11 <- 0x26c, 0x920 s11 <- 0x26c, 0x1240 s27 <- 0x22c.
+    (5952, 0xd615_4469_48ff_59d1, &[(0x458, 11), (0x920, 11), (0x1240, 27)]),
+    // PS_CompositeNoise: 0x414 s11 <- 0x26c, 0x910 s11 <- 0x26c, 0x1270 s27 <- 0x22c.
+    (7296, 0x647f_88fb_e0eb_82e7, &[(0x414, 11), (0x910, 11), (0x1270, 27)]),
+    // PS_CompositeNMBNoise: 0x460 s11 <- 0x26c, 0x958 s11 <- 0x26c, 0x12b8 s27 <- 0x22c.
+    (7360, 0x832f_8a4f_aac4_f4bf, &[(0x460, 11), (0x958, 11), (0x12b8, 27)]),
+    // PS_CompositeDM: 0x420 s11 <- 0x26c, 0x8e8 s11 <- 0x26c, 0x1200 s43 <- 0x22c.
+    (5888, 0x92cc_9787_45d9_ff21, &[(0x420, 11), (0x8e8, 11), (0x1200, 43)]),
+    // PS_CompositeNMBDM: 0x470 s11 <- 0x26c, 0x938 s11 <- 0x26c, 0x1258 s43 <- 0x22c.
+    (5952, 0x5d31_187e_e21e_0397, &[(0x470, 11), (0x938, 11), (0x1258, 43)]),
+    // PS_CompositeNoiseDM: 0x450 s11 <- 0x26c, 0x948 s11 <- 0x26c, 0x12a8 s27 <- 0x22c.
+    (7360, 0x33ee_0c14_5610_ff30, &[(0x450, 11), (0x948, 11), (0x12a8, 27)]),
+    // PS_CompositeNMBNoiseDM: 0x49c s11 <- 0x26c, 0x998 s11 <- 0x26c, 0x12f8 s27 <- 0x22c.
+    (7424, 0xdb43_9906_ab2e_fc9e, &[(0x49c, 11), (0x998, 11), (0x12f8, 27)]),
+    // PS_CompositeMaskedLUTs: 0x414 s11 <- 0x26c, 0x910 s11 <- 0x26c, 0x1848 s27 <- 0x22c.
+    (8768, 0x4948_6e8e_ead0_229b, &[(0x414, 11), (0x910, 11), (0x1848, 27)]),
+    // PS_CompositeNMBMaskedLUTs: 0x460 s11 <- 0x26c, 0x958 s11 <- 0x26c, 0x1890 s27 <- 0x22c.
+    (8832, 0x4d6c_466f_1806_0f0a, &[(0x460, 11), (0x958, 11), (0x1890, 27)]),
+    // PS_CompositeDMMaskedLUTs: 0x450 s11 <- 0x26c, 0x948 s11 <- 0x26c, 0x1880 s27 <- 0x22c.
+    (8832, 0x39bc_c800_033a_8770, &[(0x450, 11), (0x948, 11), (0x1880, 27)]),
+    // PS_CompositeNMBDMMaskedLUTs: 0x49c s11 <- 0x26c, 0x998 s11 <- 0x26c, 0x18d0 s27 <- 0x22c.
+    (8896, 0x6946_e105_aa2f_10b3, &[(0x49c, 11), (0x998, 11), (0x18d0, 27)]),
+    // CS_ComputeLuminanceBilateralGrid: 0xdc s98 <- 0x2c.
+    (2816, 0x7ebe_ae6e_3b6b_3fc3, &[(0xdc, 98)]),
+];
+
+/// The [`LAYER_SCALED`] loads of a program's code as stored.
+pub(super) fn layer_scaled(code: &[u8]) -> &'static [(usize, u8)] {
+    let (len, fnv) = (code.len(), code_key(code));
+    LAYER_SCALED.iter().find(|e| e.0 == len && e.1 == fnv).map_or(&[], |e| e.2)
+}
+
 /// `LARP_NO_SCREEN_GRADIENT=1`: entries of [`CODE`]'s kind that leave out the title's screen
 /// gradient (the dark top and bottom edges) in the twelve composite programs and in the
 /// local-exposure grid built from the same colour; see the file. Off, they apply to no program,
@@ -451,6 +495,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`LAYER_SCALED`]: set by the caller from the program's code (local change).
+    pub layer_scaled: &'static [(usize, u8)],
 }
 
 /// The lowering details of the program in `c`.
@@ -471,6 +517,7 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        layer_scaled: &[],
     }
 }
 
@@ -487,6 +534,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             uint_buffer: None,
+            layer_scaled: &[],
         }) };
 }
 
@@ -580,6 +628,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.bool(*every_host);
         any = true;
     }
+    // [`LAYER_SCALED`] (local change), by the code as stored
+    for p in &program {
+        let scaled = layer_scaled(&p.code);
+        if !scaled.is_empty() {
+            f.u64(3);
+            f.list(scaled, |f, &(at, sgpr)| {
+                f.usize(at);
+                f.u32(u32::from(sgpr));
+            });
+            any = true;
+        }
+    }
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
@@ -610,7 +670,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer, layer_scaled: _,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -694,6 +754,14 @@ impl Feed {
 
 #[cfg(test)]
 mod tests {
+    /// Every vignette strength load is listed for the 13 programs, 3 in each composite.
+    #[test]
+    fn layer_scaled_loads_cover_the_composites_and_the_grid() {
+        assert_eq!(LAYER_SCALED.len(), 13);
+        assert_eq!(LAYER_SCALED.iter().filter(|e| e.2.len() == 3).count(), 12);
+        assert!(LAYER_SCALED.iter().all(|e| e.2.iter().all(|&(at, _)| at % 4 == 0 && at < e.0)));
+    }
+
     /// Every screen-gradient entry swaps one 4-byte multiply in place, 6 in each of 13 programs.
     #[test]
     fn screen_gradient_entries_are_six_single_words_a_program() {
