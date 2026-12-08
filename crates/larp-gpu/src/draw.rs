@@ -6594,17 +6594,18 @@ impl State {
         if !crate::hud_layout::pillarboxed(output) {
             return false;
         }
+        // The interface stage's whole viewport: local, so before the lookups.
+        let [viewport] = self.viewports.as_slice() else { return false };
+        let rect = (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height);
+        if rect != (0.0, 0.0, 3840.0, 2160.0) {
+            return false;
+        }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return false };
         // The strips' program: a vertex stage reading the quad's corners
         // and a pixel stage writing black, nothing bound.
         if !p.stages.iter().any(|s| s.shader.hash == "ca5fa787aecf4e22")
             || !p.stages.iter().any(|s| s.shader.hash == "1092022f53279ee7")
         {
-            return false;
-        }
-        let [viewport] = self.viewports.as_slice() else { return false };
-        let rect = (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height);
-        if rect != (0.0, 0.0, 3840.0, 2160.0) {
             return false;
         }
         let Some(target) = crate::resource::host_copy_made(self.targets[0] as This) else {
@@ -6619,7 +6620,8 @@ impl State {
         let strip = corners
             .as_deref()
             .is_some_and(|c| crate::hud_layout::letterbox_strip(self.topology, c));
-        // The first few, said in the log (what was read and what was done).
+        // The first few, said in the log at debug level (what was read and
+        // what was done).
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 6 {
             let inputs: Vec<(u32, u32, u32)> = p
@@ -6628,7 +6630,7 @@ impl State {
                 .filter(|e| !e.per_instance)
                 .map(|e| (e.slot, e.offset, e.format))
                 .collect();
-            tracing::info!(
+            tracing::debug!(
                 ?corners,
                 ?inputs,
                 first,
@@ -6643,6 +6645,11 @@ impl State {
     /// The (x, y) of the first input element of vertices `first..first + 4`,
     /// read from title memory; `None` if the layout or a buffer does not
     /// give them as floats.
+    ///
+    /// That the lowest (slot, offset) per-vertex element is the position
+    /// holds for the strips' program (`ca5fa787aecf4e22`, by its input
+    /// layout in the log); it is an assumption about that program, not a
+    /// rule for others.
     fn quad_corners(&self, p: &HostPipeline, first: u32) -> Option<Vec<(f32, f32)>> {
         let input = p.inputs.iter().filter(|e| !e.per_instance).min_by_key(|e| (e.slot, e.offset))?;
         // R32G32B32A32, R32G32B32, R32G32 float.
