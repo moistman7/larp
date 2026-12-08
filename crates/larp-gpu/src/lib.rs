@@ -101,7 +101,6 @@ pub mod query;
 pub mod queue;
 mod queues;
 mod presentq;
-mod fgmask;
 pub mod reflex;
 pub mod regions;
 mod residency;

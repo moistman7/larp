@@ -2779,23 +2779,6 @@ struct StreamlineCamera {
     axes: [[f32; 3]; 4],
 }
 
-/// Local change: the inputs of the dispatch last submitted, for the mask of
-/// what Streamline's generated frames keep (`crate::fgmask`), left for the
-/// present to take.
-pub(crate) fn mask_inputs() -> Option<crate::fgmask::Inputs> {
-    let held = held(&SUBMITTED);
-    let i = held.as_ref()?;
-    Some(crate::fgmask::Inputs {
-        depth: i.copies.depth.clone(),
-        vectors: i.copies.vectors.clone(),
-        render: i.render,
-        vectors_size: i.vectors_size,
-        vectors_scale: i.vectors_scale,
-        planes: i.planes,
-        depth_inverted: i.depth_inverted,
-    })
-}
-
 /// Local change: the last frame's camera given to Streamline.
 static STREAMLINE_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 
