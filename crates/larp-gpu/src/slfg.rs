@@ -63,6 +63,115 @@ const VIEWPORT_FG: u32 = 0;
 /// the input copies of `crate::dlssfg`.
 const INPUT_STATE: u32 = 0x40;
 
+/// Local change: the frame without the interface, lifted as the window's
+/// picture is (HDR10 under `LARP_HDR`), in a texture of ours at rest in
+/// `NON_PIXEL_SHADER_RESOURCE`, and whether it was drawn for the present
+/// about to be made (`kBufferTypeHUDLessColor`).
+static HUDLESS: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
+static HUDLESS_DRAWN: AtomicBool = AtomicBool::new(false);
+
+/// Records on `list`, while `scene` (the title's picture, `scene_format`) is
+/// readable by pixel shaders when `scene_is_hudless`: the frame without the
+/// interface into our texture of the window's `size` and format `out`,
+/// drawn by the same pass and lift as the window's picture
+/// (`crate::planes::record`) from `copy` (the title's picture before its
+/// interface composite, `crate::hudless`, a copy's destination at rest) or,
+/// where the interface is a plane of its own, from `scene`. Nothing without
+/// either. Streamline compares it with the back buffer to tell the
+/// interface, so both must be lifted alike.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_hudless(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    size: [u32; 2],
+    out: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    scene: &ID3D12Resource,
+    scene_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    scene_is_hudless: bool,
+    copy: Option<ID3D12Resource>,
+) {
+    HUDLESS_DRAWN.store(false, Release);
+    if std::env::var("LARP_SL_HUDLESS").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let source = match (&copy, scene_is_hudless) {
+        (Some(copy), _) => copy.clone(),
+        (None, true) => scene.clone(),
+        (None, false) => return,
+    };
+    let target = {
+        let mut held = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+        match held.as_ref().filter(|(_, s, f)| *s == size && *f == out.0) {
+            Some((t, _, _)) => t.clone(),
+            None => {
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(size[0]),
+                    Height: size[1],
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: out,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                };
+                let mut made: Option<ID3D12Resource> = None;
+                // SAFETY: plain object creation.
+                let ok = unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        None,
+                        &mut made,
+                    )
+                };
+                let Some(t) = ok.ok().and(made) else {
+                    tracing::warn!("Streamline: no texture for the frame without the interface");
+                    return;
+                };
+                // (Made again only on a change of the window's size or
+                // format, after its buffers were made again.)
+                *held = Some((t.clone(), size, out.0));
+                t
+            }
+        }
+    };
+    let t = crate::host::transition;
+    // SAFETY: an open list of ours; our texture at rest; the copy at rest as
+    // a copy's destination, or the scene readable as the caller says.
+    unsafe {
+        let mut before = vec![t(&target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)];
+        if copy.is_some() {
+            before.push(t(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+        }
+        list.ResourceBarrier(&before);
+        let drawn = crate::planes::record(host, list, &target, size, out, &source, scene_format, false);
+        let mut after = vec![t(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
+        if copy.is_some() {
+            after.push(t(&source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
+        }
+        list.ResourceBarrier(&after);
+        if !drawn {
+            return;
+        }
+    }
+    HUDLESS_DRAWN.store(true, Release);
+}
+
+/// The frame without the interface drawn for the present about to be made,
+/// once, with its size.
+fn take_hudless() -> Option<(ID3D12Resource, [u32; 2])> {
+    if !HUDLESS_DRAWN.swap(false, AcqRel) {
+        return None;
+    }
+    let held = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+    held.as_ref().map(|(t, s, _)| (t.clone(), *s))
+}
+
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -878,10 +987,17 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-        let tags = [
+        // Local change: the frame without the interface (`draw_hudless`).
+        let hudless = take_hudless();
+        let mut bare = hudless.as_ref().map(|(texture, _)| abi::Resource::texture(texture.as_raw(), INPUT_STATE));
+        let mut tags = vec![
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
         ];
+        if let (Some(bare), Some((_, bare_size))) = (bare.as_mut(), hudless.as_ref()) {
+            tags.push(abi::ResourceTag::new(bare, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*bare_size)));
+            once!(info, size = ?bare_size, "Streamline: the frame without the interface tagged (lifted as the window's picture)");
+        }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -906,7 +1022,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
