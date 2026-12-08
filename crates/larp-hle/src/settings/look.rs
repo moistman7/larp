@@ -91,6 +91,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
