@@ -361,15 +361,20 @@ fn make_layer(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
+    // Every clear of the layer is to transparent black: the fast-clear value must match it.
+    let clear = D3D12_CLEAR_VALUE {
+        Format: desc.Format,
+        Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0; 4] },
+    };
     let mut markers: Option<ID3D12Resource> = None;
-    // SAFETY: a valid description and out pointer.
+    // SAFETY: a valid description, clear value and out pointer.
     unsafe {
         host.device.CreateCommittedResource(
             &heap,
             D3D12_HEAP_FLAG_NONE,
             desc,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
-            None,
+            Some(&raw const clear),
             &mut markers,
         )?;
     }
