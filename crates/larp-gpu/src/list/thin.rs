@@ -74,11 +74,18 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        (auto || asked.as_deref() == Some("1")) && crate::host::host().is_some() && {
-            let _ = AUTO.set(auto);
-            start();
-            true
+        if !(auto || asked.as_deref() == Some("1")) {
+            return false;
         }
+        // Asked for but no host device yet: said, so a tester does not take a run without it
+        // for one with it (jfm1894 on #3863; every caller today comes after the device).
+        if crate::host::host().is_none() {
+            tracing::warn!(asked = asked.as_deref(), "LARP_DEFER_LISTS asked for before the host device was made: off for this run");
+            return false;
+        }
+        let _ = AUTO.set(auto);
+        start();
+        true
     })
 }
 
@@ -605,6 +612,11 @@ pub(crate) fn rewriting() -> bool {
 /// Persistent table `i` is about to be written on this thread: in a rewrite,
 /// no draw reads it until the rewrite ends.
 pub(crate) fn table_writing(i: u32) {
+    if i as usize >= TABLES {
+        // Tables past the locks' count share them (more waiting, no lock missed): said once.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(table = i, locks = TABLES, "deferred lists: a table past the lock count; it shares a lock"));
+    }
     let table = i as usize % TABLES;
     if !REWRITING.get() || LOCKED.get() >> table & 1 != 0 {
         return;

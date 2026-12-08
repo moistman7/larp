@@ -20,8 +20,11 @@
 //!
 //! [`Adapt`] tries each way for a [`WINDOW`] in turn, [`PAIRS`] times, then
 //! keeps the faster for [`HOLD`] and tries again. A window is scored by its
-//! mean frame time plus half the mean change from one frame to the next
-//! (uneven frames count against a way even when the mean is shorter). Only
+//! mean frame time, plus half the mean change from one frame to the next
+//! (uneven frames count against a way even when the mean is shorter), plus a
+//! quarter of how far its longest frame lies above the mean (a way that
+//! hitches loses though its mean is shorter: the window's longest of ~30-60
+//! frames is its p97-p98). Only
 //! neighbouring windows of a like load are compared (draws a frame within
 //! [`LIKE_DRAWS`]), as the title's load moves with the camera. Deferring is
 //! kept only if it wins by [`MARGIN`] in most pairs; a tie keeps the title's
@@ -49,6 +52,8 @@ const FEW_DRAWS: f64 = 500.0;
 const MARGIN: f64 = 0.03;
 /// The weight of the frame-to-frame change in a window's score.
 const UNEVEN: f64 = 0.5;
+/// The weight of the longest frame's distance above the mean.
+const TAIL: f64 = 0.25;
 
 /// A window's frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -60,12 +65,15 @@ pub(super) struct Window {
     steps: f64,
     steps_n: u32,
     draws: f64,
+    /// The longest frame, ms.
+    worst: f64,
 }
 
 impl Window {
     fn add(&mut self, ms: f64, step: Option<f64>, draws: f64) {
         self.frames += 1;
         self.ms += ms;
+        self.worst = self.worst.max(ms);
         self.draws += draws;
         if let Some(step) = step {
             self.steps += step;
@@ -77,15 +85,16 @@ impl Window {
         self.draws / f64::from(self.frames.max(1))
     }
 
-    /// Mean frame time plus [`UNEVEN`] times the mean change from one frame
-    /// to the next, ms; `None` if the window says nothing.
+    /// Mean frame time, plus [`UNEVEN`] times the mean change from one frame
+    /// to the next, plus [`TAIL`] times the longest frame's distance above the
+    /// mean, ms; `None` if the window says nothing.
     fn score(&self) -> Option<f64> {
         if self.frames < 3 || self.draws() < FEW_DRAWS {
             return None;
         }
         let mean = self.ms / f64::from(self.frames);
         let uneven = if self.steps_n > 0 { self.steps / f64::from(self.steps_n) } else { 0.0 };
-        Some(mean + UNEVEN * uneven)
+        Some(mean + UNEVEN * uneven + TAIL * (self.worst - mean).max(0.0))
     }
 }
 
@@ -269,6 +278,18 @@ mod tests {
     }
 
     #[test]
+    fn a_shorter_mean_with_a_hitch_every_second_loses() {
+        // jfm1894 on #3863: a mean ~19% shorter, but one 80 ms frame in each
+        // window; without the tail in the score deferring would win.
+        let (mut at, mut drawn) = (Instant::now(), 0);
+        let mut a = Adapt::new(at);
+        let v = run(&mut a, &mut at, &mut drawn, 16.0, |defer, n| {
+            if defer { (if n % 30 == 0 { 80.0 } else { 25.0 }, 6000) } else { (33.0, 6000) }
+        });
+        assert!(!v[0].defer, "{v:?}");
+    }
+
+    #[test]
     fn a_tie_keeps_the_titles_threads() {
         // At a frame-rate cap both ways give the same frames.
         let (mut at, mut drawn) = (Instant::now(), 0);
@@ -288,8 +309,8 @@ mod tests {
 
     #[test]
     fn windows_of_unlike_load_are_not_compared() {
-        let on = Window { frames: 40, ms: 40.0 * 25.0, steps: 0.0, steps_n: 39, draws: 40.0 * 4000.0 };
-        let off = Window { frames: 30, ms: 30.0 * 33.0, steps: 0.0, steps_n: 29, draws: 30.0 * 9000.0 };
+        let on = Window { frames: 40, ms: 40.0 * 25.0, steps: 0.0, steps_n: 39, draws: 40.0 * 4000.0, worst: 25.0 };
+        let off = Window { frames: 30, ms: 30.0 * 33.0, steps: 0.0, steps_n: 29, draws: 30.0 * 9000.0, worst: 33.0 };
         let v = verdict(&[(on, off); PAIRS]);
         assert_eq!(v.pairs, 0);
         assert!(!v.defer);
