@@ -190,8 +190,18 @@ pub struct Resource {
 }
 
 impl Resource {
-    /// A 2D texture in host state `state`.
-    pub fn texture(native: *mut c_void, state: u32) -> Self {
+    /// A 2D texture in host state `state` with its D3D12 description fields populated.
+    /// `flags` holds Vulkan `VkImageCreateFlags` in Streamline and stays `0` on D3D12.
+    #[allow(clippy::too_many_arguments)]
+    pub fn texture(
+        native: *mut c_void,
+        state: u32,
+        width: u32,
+        height: u32,
+        native_format: u32,
+        mip_levels: u32,
+        array_layers: u32,
+    ) -> Self {
         Resource {
             base: BaseStructure::new(RESOURCE, 1),
             kind: RESOURCE_TEX2D,
@@ -199,11 +209,11 @@ impl Resource {
             memory: std::ptr::null_mut(),
             view: std::ptr::null_mut(),
             state,
-            width: 0,
-            height: 0,
-            native_format: 0,
-            mip_levels: 0,
-            array_layers: 0,
+            width,
+            height,
+            native_format,
+            mip_levels,
+            array_layers,
             gpu_virtual_address: 0,
             flags: 0,
             usage: 0,
@@ -799,5 +809,20 @@ mod tests {
         assert_eq!(result_name(RESULT_FEATURE_NOT_SUPPORTED), "feature not supported");
         assert_eq!(result_name(RESULT_WARN_OUT_OF_VRAM), "warning: out of VRAM");
         assert_eq!(result_name(-1), "unknown result");
+    }
+
+    #[test]
+    fn texture_populates_d3d12_metadata_with_zero_vulkan_flags() {
+        let ptr = 0x1234usize as *mut c_void;
+        let res = Resource::texture(ptr, 0x40, 1488, 832, 34, 1, 1);
+        assert_eq!(res.kind, RESOURCE_TEX2D);
+        assert_eq!(res.native, ptr);
+        assert_eq!(res.state, 0x40);
+        assert_eq!(res.width, 1488);
+        assert_eq!(res.height, 832);
+        assert_eq!(res.native_format, 34);
+        assert_eq!(res.mip_levels, 1);
+        assert_eq!(res.array_layers, 1);
+        assert_eq!(res.flags, 0);
     }
 }

@@ -947,6 +947,33 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+fn describe_texture(resource: &ID3D12Resource, state: u32) -> Option<abi::Resource> {
+    // SAFETY: `resource` is a live host D3D12 texture.
+    let desc = unsafe { resource.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        debug_assert_eq!(
+            desc.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            "Streamline RESOURCE_TEX2D tag requires a 2D texture"
+        );
+        once!(
+            warn,
+            dimension = desc.Dimension.0,
+            "Streamline: expected 2D texture for DLSS-G resource tag; skipping frame"
+        );
+        return None;
+    }
+    let width = u32::try_from(desc.Width).ok()?;
+    Some(abi::Resource::texture(
+        resource.as_raw(),
+        state,
+        width,
+        desc.Height,
+        desc.Format.0 as u32,
+        u32::from(desc.MipLevels),
+        u32::from(desc.DepthOrArraySize),
+    ))
+}
+
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
@@ -985,11 +1012,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             return false;
         }
-        let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
-        let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        let (Some(mut depth), Some(mut vectors)) = (
+            describe_texture(&f.depth, INPUT_STATE),
+            describe_texture(&f.vectors, INPUT_STATE),
+        ) else {
+            return false;
+        };
         // Local change: the frame without the interface (`draw_hudless`).
         let hudless = take_hudless();
-        let mut bare = hudless.as_ref().map(|(texture, _)| abi::Resource::texture(texture.as_raw(), INPUT_STATE));
+        let mut bare = hudless.as_ref().and_then(|(texture, _)| describe_texture(texture, INPUT_STATE));
         let mut tags = vec![
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
