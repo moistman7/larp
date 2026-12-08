@@ -1539,6 +1539,7 @@ impl Presenting {
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
         PRESENTED.fetch_add(1, Relaxed);
+        pacing::sample(&self.swap_chain);
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -2134,6 +2135,7 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
+        pacing::title(p.step);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
         let step = clamp_step(p.step);
@@ -2524,6 +2526,7 @@ fn pacer() {
             if made || took >= most {
                 p.anchor = None;
                 let shift = took.min(most);
+                pacing::made(took, !made);
                 for (at, _) in p.waiting.iter_mut() {
                     *at += shift;
                 }
@@ -2859,5 +2862,150 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+/// Local change: frame generation's pacing as the screen saw it, logged every
+/// 5 s while it runs (`LARP_FG_PACING_LOG=0` turns it off). The intervals are
+/// DXGI's own display times of consecutive presents (`GetFrameStatistics`),
+/// so uneven steps on screen show here even when the presents were even.
+pub(crate) mod pacing {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, IDXGISwapChain3};
+
+    #[derive(Default)]
+    struct Stats {
+        since: Option<Instant>,
+        last: Option<(u32, i64)>,
+        shown_ms: Vec<f32>,
+        missed: u32,
+        made_ms: Vec<f32>,
+        made_capped: u32,
+        title_ms: Vec<f32>,
+        late: u64,
+        dropped: u64,
+    }
+
+    static STATS: Mutex<Option<Stats>> = Mutex::new(None);
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_FG_PACING_LOG").map_or(true, |v| v.trim() != "0"))
+    }
+
+    fn qpc_ms() -> f64 {
+        static F: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        *F.get_or_init(|| {
+            let mut f = 0i64;
+            // SAFETY: an out pointer of ours.
+            unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut f) };
+            if f > 0 { 1000.0 / f as f64 } else { 0.0 }
+        })
+    }
+
+    fn with(f: impl FnOnce(&mut Stats)) {
+        if !on() {
+            return;
+        }
+        let mut s = super::held(&STATS);
+        f(s.get_or_insert_with(Stats::default));
+    }
+
+    /// After each Present of ours: the last frame the screen showed.
+    pub(crate) fn sample(swap_chain: &IDXGISwapChain3) {
+        if !on() {
+            return;
+        }
+        let mut st = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: our swap chain and an out struct of ours.
+        if unsafe { swap_chain.GetFrameStatistics(&mut st) }.is_err() {
+            return;
+        }
+        let at = st.SyncQPCTime;
+        with(|s| {
+            if let Some((count, qpc)) = s.last
+                && st.PresentCount != count
+            {
+                let steps = st.PresentCount.wrapping_sub(count);
+                if steps == 1 {
+                    s.shown_ms.push(((at - qpc) as f64 * qpc_ms()) as f32);
+                } else {
+                    s.missed += steps.saturating_sub(1);
+                }
+            }
+            s.last = Some((st.PresentCount, at));
+        });
+        report();
+    }
+
+    /// The card made a frame's first generated picture `took` after the
+    /// title's present (`capped`: it had not when the pacer stopped waiting).
+    pub(crate) fn made(took: Duration, capped: bool) {
+        with(|s| {
+            s.made_ms.push(took.as_secs_f32() * 1000.0);
+            s.made_capped += u32::from(capped);
+        });
+    }
+
+    /// The step between two of the title's presents.
+    pub(crate) fn title(step: Duration) {
+        with(|s| s.title_ms.push(step.as_secs_f32() * 1000.0));
+    }
+
+    fn spread(v: &mut [f32]) -> String {
+        if v.is_empty() {
+            return "none".to_owned();
+        }
+        v.sort_by(f32::total_cmp);
+        let n = v.len() as f32;
+        let mean = v.iter().sum::<f32>() / n;
+        let sd = (v.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n).sqrt();
+        let pct = |p: f32| v[((v.len() - 1) as f32 * p).round() as usize];
+        format!(
+            "avg {mean:.1} sd {sd:.1} min {:.1} p5 {:.1} p50 {:.1} p95 {:.1} max {:.1} (n {})",
+            v[0],
+            pct(0.05),
+            pct(0.5),
+            pct(0.95),
+            v[v.len() - 1],
+            v.len()
+        )
+    }
+
+    fn report() {
+        let mut guard = super::held(&STATS);
+        let Some(s) = guard.as_mut() else { return };
+        let now = Instant::now();
+        let since = *s.since.get_or_insert(now);
+        if now.duration_since(since) < Duration::from_secs(5) {
+            return;
+        }
+        let late = super::LATE.load(Relaxed);
+        let dropped = super::DROPPED.load(Relaxed);
+        let mut shown = std::mem::take(&mut s.shown_ms);
+        let target = {
+            let mut t = s.title_ms.clone();
+            t.sort_by(f32::total_cmp);
+            t.get(t.len() / 2).copied().unwrap_or(0.0) / (super::generated_each() + 1) as f32
+        };
+        let off = shown.iter().filter(|&&x| (x - target).abs() > 2.0).count();
+        tracing::info!(
+            "frame generation pacing: on screen {}; {} of them more than 2 ms off {:.1}; {} presents not seen; \
+             first generated picture made after the title's present {} ({} not made in time); title steps {}; \
+             {} own pictures shown late, {} generated let go",
+            spread(&mut shown),
+            off,
+            target,
+            s.missed,
+            spread(&mut s.made_ms),
+            s.made_capped,
+            spread(&mut s.title_ms),
+            late - s.late,
+            dropped - s.dropped,
+        );
+        *s = Stats { since: Some(now), last: s.last, late, dropped, ..Stats::default() };
     }
 }
