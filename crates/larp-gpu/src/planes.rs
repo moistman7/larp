@@ -49,6 +49,9 @@ Texture2D<float4> plane : register(t0);
 // The HDR gain (flags & 4): a copy of the final picture pass's 10-bit target
 // made right after it drew ([`keep_gain`]); the gain's 8-bit code is in its low bits.
 Texture2D<float4> gains : register(t1);
+// Local change (HDR under frame generation): the motion vectors of the real
+// frame a generated one was made towards ([`Moved`]); a null view otherwise.
+Texture2D<float4> vectors : register(t2);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float exposure_mul;
@@ -59,6 +62,12 @@ cbuffer Params : register(b0) {
     float peak_nits;
     float gamma;
     float ui_nits;
+    // A generated frame's way back to the real frame the gain is of
+    // ([`Moved`]): motion vector units to UV, the part of the vector texture
+    // in use, and how much of the vector to go back (0: a real frame).
+    float2 mv_scale;
+    float2 mv_size;
+    float mv_back;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -115,11 +124,53 @@ float3 hdr10(float3 nits) {
     };
     return linear_to_pq(max(mul(TO_2020, nits), 0.0));
 }
+// Where the gain of the picture's point at `uv` is: there on a real frame. On a
+// generated one, the gain copy is the real frame's (the one the generated frames
+// lead up to), and a moving point is not yet where that frame has it: it is
+// `mv_back` of its motion vector (which points from the real frame to the one
+// before) away, so the gain is read that far back the other way.
+//
+// Which way the title's vectors point, and whether the gain copy already
+// holds the frame after, are not taken on trust: the copy's high bits are
+// that frame's own SDR colour, so points along the vector both ways, at half
+// and whole steps, are tried, and the one whose colour is the generated
+// point's is taken (the nearer one on a tie). A point no candidate matches
+// (newly uncovered) takes the least gain of them, never a stray highlight.
+float3 gain_colour(float2 uv) {
+    uint w, h;
+    gains.GetDimensions(w, h);
+    if (w == 0 || h == 0) return 0.0;
+    uint2 at = min(uint2(saturate(uv) * float2(w, h)), uint2(w - 1, h - 1));
+    return gains.Load(int3(at, 0)).rgb;
+}
+float2 gain_uv(float2 uv, float3 colour) {
+    if (mv_back <= 0.0) return uv;
+    uint2 last = uint2(max(mv_size, 1.0)) - 1u;
+    uint2 at = min(uint2(saturate(uv) * mv_size), last);
+    float2 mv = vectors.Load(int3(at, 0)).xy;
+    if (any(!isfinite(mv))) return uv;
+    float2 step = mv * mv_scale;
+    static const float K[9] = { 0.0, -0.5, 0.5, -1.0, 1.0, -1.5, 1.5, -2.0, 2.0 };
+    float2 best = uv;
+    float best_err = 1e9;
+    float2 least = uv;
+    float least_gain = 1e9;
+    [unroll] for (int i = 0; i < 9; i++) {
+        float2 c = uv + step * K[i];
+        if (any(c < 0.0) || any(c > 1.0)) continue;
+        float3 d = abs(gain_colour(c) - colour);
+        float err = d.r + d.g + d.b + 0.004 * abs(K[i]);
+        if (err < best_err) { best_err = err; best = c; }
+        float g = gain_at(c);
+        if (g < least_gain) { least_gain = g; least = c; }
+    }
+    return best_err < 0.12 ? best : least;
+}
 // The title's SDR picture as the base, its highlights lifted by the scene's gain.
 float4 sdr_lifted(float4 v, float2 uv) {
     float3 l = pow(saturate(v.rgb), gamma) * exposure_mul;
     float y = dot(l, float3(0.2126, 0.7152, 0.0722));
-    l *= shoulder(y * gain_at(uv)) / max(y, 1e-6);
+    l *= shoulder(y * gain_at(gain_uv(uv, saturate(v.rgb)))) / max(y, 1e-6);
     return float4(hdr10(l * paper_white_nits), 1.0);
 }
 // The interface's colours are weighted by its alpha: encoded unweighted, then
@@ -211,12 +262,12 @@ pub fn exposure_status() -> String {
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records [`EACH`] (the plane, the HDR gain
-/// copy) for each plane it draws.
-const VIEWS: u32 = 128;
+/// copy, a generated frame's motion vectors) for each plane it draws.
+const VIEWS: u32 = 192;
 /// The views of one draw.
-const EACH: u32 = 2;
+const EACH: u32 = 3;
 /// The draw's 32-bit root constants (`cbuffer Params`).
-const CONSTANTS: usize = 6;
+const CONSTANTS: usize = 11;
 
 /// Local change (HDR from an SDR base): whether the window's back buffer is
 /// an HDR10 one of ours ([`set_hdr`]).
@@ -553,6 +604,37 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    record_moved(host, list, back, size, format, plane, viewed, blend, None)
+}
+
+/// Local change (HDR under frame generation): a generated frame is lifted by
+/// the gain copy of the real frame it leads up to, so its highlights are read
+/// back along that frame's motion vectors ([`gain_uv`] in the shader).
+pub(crate) struct Moved<'a> {
+    /// Our copy of the real frame's motion vectors, readable by pixel shaders.
+    pub vectors: &'a ID3D12Resource,
+    /// Motion vector units to UV, each axis.
+    pub scale: [f32; 2],
+    /// The part of the vector texture in use.
+    pub size: [u32; 2],
+    /// How much of the vector a generated frame is short of the real frame:
+    /// 1 - its time between the frame before (0) and the real one (1).
+    pub back: f32,
+}
+
+/// [`record`], for a generated frame: `moved` says how its highlights are found.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_moved(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    moved: Option<Moved>,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let lifted = hdr();
@@ -584,6 +666,11 @@ pub(crate) fn record(
             None
         };
         host.device.CreateShaderResourceView(gain.as_ref(), Some(&view(DXGI_FORMAT_R10G10B10A2_UNORM)), cpu(1));
+        // The motion vectors only where there is a gain to move.
+        let moved = moved.filter(|_| gain.is_some() && !blend);
+        let vectors = moved.as_ref().map(|m| m.vectors);
+        let vectors_viewed = vectors.map_or(DXGI_FORMAT_R16G16_FLOAT, |v| typed(v.GetDesc().Format));
+        host.device.CreateShaderResourceView(vectors, Some(&view(vectors_viewed)), cpu(2));
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
@@ -606,6 +693,11 @@ pub(crate) fn record(
             look.peak.to_bits(),
             look.gamma.to_bits(),
             look.ui.to_bits(),
+            moved.as_ref().map_or(0.0, |m| m.scale[0]).to_bits(),
+            moved.as_ref().map_or(0.0, |m| m.scale[1]).to_bits(),
+            moved.as_ref().map_or(0.0, |m| m.size[0] as f32).to_bits(),
+            moved.as_ref().map_or(0.0, |m| m.size[1] as f32).to_bits(),
+            moved.as_ref().map_or(0.0, |m| m.back.clamp(0.0, 1.0)).to_bits(),
         ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
@@ -775,6 +867,18 @@ pub(crate) fn hdr10_of_sdr(rgb: [f32; 3]) -> [f32; 3] {
         let y = (n / 10000.0).powf(0.159_301_76);
         ((0.835_937_5 + 18.851_563 * y) / (1.0 + 18.6875 * y)).powf(78.84375)
     })
+}
+
+/// A view format for a texture of `format`: a typeless one read as floats
+/// (the title's motion vectors are 16- or 32-bit float pairs).
+fn typed(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    match format {
+        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        other => other,
+    }
 }
 
 #[cfg(test)]
