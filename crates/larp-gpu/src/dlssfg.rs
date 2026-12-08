@@ -1836,6 +1836,20 @@ fn dlssg_clip_inputs() -> bool {
     })
 }
 
+/// Local change: DLSS frame generation given no camera motion of its own
+/// (identity clip-to-clip, `LARP_DLSSG_CAMERA=identity`), as for Streamline.
+fn dlssg_identity_camera() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let identity = std::env::var("LARP_DLSSG_CAMERA").is_ok_and(|v| v.trim().eq_ignore_ascii_case("identity"));
+        tracing::info!(
+            camera = if identity { "none (identity)" } else { "the title's, frame to frame" },
+            "DLSS frame generation: camera motion"
+        );
+        identity
+    })
+}
+
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
 /// code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
@@ -1885,8 +1899,13 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
         map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
         map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
     } else {
-        map.set_pointer(c"DLSSG.ClipToPrevClip", identity.as_ptr().cast());
-        map.set_pointer(c"DLSSG.PrevClipToClip", identity.as_ptr().cast());
+        // The camera's own motion too (`LARP_DLSSG_CAMERA=identity` leaves
+        // it to the vectors alone): DLSS-G tells what a turning camera
+        // uncovers behind the player from it.
+        let (to_earlier, from_earlier) =
+            if dlssg_identity_camera() { (&identity, &identity) } else { (&e.clip_to_earlier, &e.earlier_to_clip) };
+        map.set_pointer(c"DLSSG.ClipToPrevClip", to_earlier.as_ptr().cast());
+        map.set_pointer(c"DLSSG.PrevClipToClip", from_earlier.as_ptr().cast());
         map.set_f32(c"DLSSG.JitterOffsetX", inputs.jitter[0]);
         map.set_f32(c"DLSSG.JitterOffsetY", inputs.jitter[1]);
         map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
