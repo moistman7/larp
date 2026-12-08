@@ -42,9 +42,9 @@
 //! ours or the title's own translate them is tried and chosen while the
 //! title runs ([`adapt`]).
 //!
-//! `LARP_DEFER_THREADS=<n>`: translating threads (1 to 64; default the
-//! logical processors less two, at most 8: the best of 4, 8, 16 and 32 at a
-//! heavy spot, more contend inside translation).
+//! Translating threads: the logical processors less two, at most 8 (the
+//! best of 4, 8, 16 and 32 at a heavy spot; more contend inside
+//! translation).
 
 use super::*;
 use std::collections::VecDeque;
@@ -423,12 +423,9 @@ thread_local! {
 
 fn threads() -> usize {
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    match std::env::var("LARP_DEFER_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-        Some(n) => n.clamp(1, 64),
-        // (8: the best of 4, 8, 16 and 32 at a heavy spot, round 7; more
-        // contend inside translation.)
-        None => cpus.saturating_sub(2).clamp(1, 8),
-    }
+    // (8: the best of 4, 8, 16 and 32 at a heavy spot, round 7; more
+    // contend inside translation.)
+    cpus.saturating_sub(2).clamp(1, 8)
 }
 
 fn start() {
