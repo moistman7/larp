@@ -7,7 +7,10 @@
 //! Here, not in `src/`: `emit/by_hash.rs` is among `larp_shader::sources`, and
 //! a test added to it would change the key of every kept translation. The rules
 //! are read from the text of `emit/by_hash/code.rs`, whose table is the
-//! crate's own.
+//! crate's own. That ties this test to the layout of `code.rs`: each rule
+//! starting at `Code {`, its `fnv: 0x..,` on one line and its `words: &[`
+//! list closed by `]` outside comments. A reflow of that file that breaks
+//! these can fail this test without any regression in the rules.
 
 use std::path::Path;
 
