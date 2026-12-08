@@ -18,6 +18,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 pub(crate) struct PresentQueue {
     pub(crate) queue: ID3D12CommandQueue,
@@ -143,6 +144,161 @@ impl PresentQueue {
         while unsafe { self.presents.GetCompletedValue() } < value && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
         }
+    }
+}
+
+/// The swap chain's buffers may be written only on the queue it was made on
+/// (elsewhere the device is removed, `DXGI_ERROR_ACCESS_DENIED`). The
+/// present without frame generation draws on the graphics queue, so there it
+/// draws into a picture of ours for the buffer ([`stand_in`]), copied into
+/// the buffer here before the present ([`copy_and_present`]).
+struct StandIn {
+    texture: ID3D12Resource,
+    made_for: (u64, u32, i32),
+}
+
+struct CopyList {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    sent: u64,
+}
+
+#[derive(Default)]
+struct Copies {
+    stand_ins: Vec<Option<StandIn>>,
+    lists: Vec<CopyList>,
+    fence: Option<ID3D12Fence>,
+    sent: u64,
+}
+
+// SAFETY: D3D12 objects used under the lock.
+unsafe impl Send for Copies {}
+
+static COPIES: Mutex<Option<Copies>> = Mutex::new(None);
+
+fn copies() -> std::sync::MutexGuard<'static, Option<Copies>> {
+    COPIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The picture the present without frame generation draws into in place of
+/// back buffer `index` (`back`): same size and format, at rest in the
+/// common (present) state, as the buffer is.
+pub(crate) fn stand_in(device: &ID3D12Device, index: u32, back: &ID3D12Resource) -> Option<ID3D12Resource> {
+    // SAFETY: plain reads and object creation.
+    unsafe {
+        let desc = back.GetDesc();
+        let key = (desc.Width, desc.Height, desc.Format.0);
+        let mut guard = copies();
+        let c = guard.get_or_insert_with(Copies::default);
+        let i = index as usize;
+        if c.stand_ins.len() <= i {
+            c.stand_ins.resize_with(i + 1, || None);
+        }
+        if let Some(s) = c.stand_ins[i].as_ref().filter(|s| s.made_for == key) {
+            return Some(s.texture.clone());
+        }
+        let mut made: Option<ID3D12Resource> = None;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let texture_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: desc.Width,
+            Height: desc.Height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: desc.Format,
+            SampleDesc: desc.SampleDesc,
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        if let Err(e) = device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &texture_desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut made,
+        ) {
+            tracing::warn!(error = %e, "presents: no picture to draw in for a back buffer");
+            return None;
+        }
+        let texture = made?;
+        if c.stand_ins[i].is_some() {
+            // The old one may still be read by a copy here.
+            if let Some(q) = get() {
+                drop(guard);
+                q.idle();
+                guard = copies();
+            }
+        }
+        let c = guard.get_or_insert_with(Copies::default);
+        c.stand_ins[i] = Some(StandIn { texture: texture.clone(), made_for: key });
+        Some(texture)
+    }
+}
+
+impl PresentQueue {
+    /// After the graphics queue was sent the list that drew `stand_in`: here,
+    /// behind it, `stand_in` is copied into `back`, then `present` presents.
+    pub(crate) fn copy_and_present(
+        &self,
+        device: &ID3D12Device,
+        graphics: &ID3D12CommandQueue,
+        back: &ID3D12Resource,
+        stand_in: &ID3D12Resource,
+        present: impl FnOnce(),
+    ) {
+        self.after_graphics(graphics);
+        let copied = {
+            let mut guard = copies();
+            let c = guard.get_or_insert_with(Copies::default);
+            // SAFETY: plain object creation, a list of ours recorded and sent
+            // on our queue once its last run has finished.
+            unsafe {
+                (|| -> windows::core::Result<()> {
+                    if c.fence.is_none() {
+                        c.fence = Some(device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?);
+                    }
+                    let fence = c.fence.clone().expect("made above");
+                    let finished = fence.GetCompletedValue();
+                    let index = match c.lists.iter().position(|l| l.sent <= finished) {
+                        Some(i) => i,
+                        None => {
+                            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                            let list: ID3D12GraphicsCommandList =
+                                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                            list.Close()?;
+                            c.lists.push(CopyList { allocator, list, sent: 0 });
+                            c.lists.len() - 1
+                        }
+                    };
+                    let value = c.sent + 1;
+                    let l = &mut c.lists[index];
+                    l.allocator.Reset()?;
+                    l.list.Reset(&l.allocator, None)?;
+                    l.list.ResourceBarrier(&[
+                        crate::host::transition(stand_in, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        crate::host::transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    l.list.CopyResource(back, stand_in);
+                    l.list.ResourceBarrier(&[
+                        crate::host::transition(stand_in, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                        crate::host::transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                    ]);
+                    l.list.Close()?;
+                    self.queue.ExecuteCommandLists(&[Some(l.list.cast()?)]);
+                    self.queue.Signal(&fence, value)?;
+                    l.sent = value;
+                    c.sent = value;
+                    Ok(())
+                })()
+            }
+        };
+        if let Err(e) = copied {
+            tracing::warn!(error = %e, "presents: the picture could not be copied into the back buffer");
+        }
+        present();
+        self.presented();
     }
 }
 

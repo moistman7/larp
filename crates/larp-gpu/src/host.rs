@@ -16839,6 +16839,15 @@ impl Host {
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
+            // Local change: with the swap chain on its own queue
+            // (`crate::presentq`), its buffers are written only there: drawn
+            // here into a picture of ours, copied into the buffer there.
+            let own_queue = crate::presentq::get();
+            let swap_back = back;
+            let back = match own_queue {
+                Some(_) => crate::presentq::stand_in(&self.device, index, &swap_back)?,
+                None => swap_back.clone(),
+            };
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -16956,13 +16965,11 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                let own_queue = crate::presentq::get();
-                if let Some(q) = own_queue {
-                    q.after_graphics(&self.queues[crate::queues::GRAPHICS]);
-                }
-                presented(p.swap_chain.Present(0, present_flags()));
-                if let Some(q) = own_queue {
-                    q.presented();
+                match own_queue {
+                    Some(q) => q.copy_and_present(&self.device, &self.queues[crate::queues::GRAPHICS], &swap_back, &back, || {
+                        presented(p.swap_chain.Present(0, present_flags()));
+                    }),
+                    None => presented(p.swap_chain.Present(0, present_flags())),
                 }
                 if streamline {
                     crate::slfg::after_present();
