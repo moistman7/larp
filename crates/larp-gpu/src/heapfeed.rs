@@ -567,6 +567,9 @@ fn cards_own_mine<R>(f: impl FnOnce(Option<&[(usize, usize)]>) -> R) -> R {
 /// [`written`] through this thread's shard, the heap made: false when the
 /// shards are off (the caller goes the feed's way).
 fn written_sharded(address: usize, end: usize, event: Event) -> bool {
+    if !outside_lock() {
+        return false;
+    }
     let shards = shards();
     if shards.is_empty() {
         return false;
@@ -733,9 +736,21 @@ impl Pending {
     }
 }
 
-/// The bytes of an announcement are taken with the feed's lock let go.
-const fn outside_lock() -> bool {
-    true
+/// Whether the bytes of an announcement are taken with the lock let go
+/// (the feed's or a shard's): `LARP_OPT_FEED_UNLOCKED`, on unless set off,
+/// the switch #1309 names for the same path. Off, every announcement goes
+/// through the feed and takes its bytes under the feed's one lock, so no
+/// writer is ever counted and a submission never waits for one
+/// ([`writers_done`]): the way back if that wait shows on some machine.
+fn outside_lock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_OPT_FEED_UNLOCKED").is_none() || larp_core::switch::on("LARP_OPT_FEED_UNLOCKED");
+        if !on {
+            tracing::info!("the fed graphics heap: bytes taken under the feed's lock (LARP_OPT_FEED_UNLOCKED=0), no shards");
+        }
+        on
+    })
 }
 
 /// The queue's generation: moved on, under the feed's lock, by each
@@ -761,14 +776,38 @@ fn writers_done(generation: usize) {
         WRITING[generation].load(Ordering::Acquire) != 0
             || SHARD_WRITING.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
     };
+    let mut since = None;
     while busy() {
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
         } else {
+            since.get_or_insert_with(std::time::Instant::now);
             std::thread::yield_now();
         }
     }
+    if let Some(since) = since {
+        waited_long(since.elapsed());
+    }
+}
+
+/// A submission waits this long or more for title writers only when one of
+/// them was held off its core part-way through its copy.
+const LONG_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// A wait in [`writers_done`] past its spins: said once when it reaches
+/// [`LONG_WAIT`], with the switch that removes the wait.
+fn waited_long(waited: std::time::Duration) {
+    if waited < LONG_WAIT {
+        return;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            waited_ms = waited.as_secs_f64() * 1e3,
+            "the fed graphics heap: a submission waited for title threads still copying (said once;              LARP_OPT_FEED_UNLOCKED=0 takes the bytes under the lock instead, with no wait)"
+        );
+    });
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
