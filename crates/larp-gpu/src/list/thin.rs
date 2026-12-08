@@ -38,6 +38,10 @@
 //! list through `with_state` / `host_list`, which wait until the stream so
 //! far is translated and give it the list of ours ([`for_external`]).
 //!
+//! `LARP_DEFER_LISTS=auto`: lists are written down, and whether threads of
+//! ours or the title's own translate them is tried and chosen while the
+//! title runs ([`adapt`]).
+//!
 //! `LARP_DEFER_THREADS=<n>`: translating threads (1 to 64; default the
 //! logical processors less two, at most 8: the best of 4, 8, 16 and 32 at a
 //! heavy spot, more contend inside translation).
@@ -68,11 +72,53 @@ const MOST_THREADS: usize = 32;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_DEFER_LISTS").is_some_and(|v| v == "1") && crate::host::host().is_some() && {
+        let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
+        let auto = asked.as_deref() == Some("auto");
+        (auto || asked.as_deref() == Some("1")) && crate::host::host().is_some() && {
+            let _ = AUTO.set(auto);
             start();
             true
         }
     })
+}
+
+mod adapt;
+
+/// `LARP_DEFER_LISTS=auto` ([`adapt`]).
+static AUTO: OnceLock<bool> = OnceLock::new();
+/// Whether threads of ours translate what is handed over now (always with
+/// `LARP_DEFER_LISTS=1`; as [`adapt`] decides with `auto`).
+static DEFERRING: AtomicBool = AtomicBool::new(true);
+static ADAPT: Mutex<Option<adapt::Adapt>> = Mutex::new(None);
+
+fn deferring() -> bool {
+    DEFERRING.load(Relaxed)
+}
+
+/// A frame the title presented (`crate::host`'s meter): with
+/// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
+pub(crate) fn frame(now: std::time::Instant) {
+    if !AUTO.get().copied().unwrap_or(false) {
+        return;
+    }
+    let mut adapt = held(&ADAPT);
+    let adapt = adapt.get_or_insert_with(|| {
+        tracing::info!("deferred lists (auto): trying threads of ours and the title's own in turn");
+        adapt::Adapt::new(now)
+    });
+    let verdict = adapt.frame(now, crate::draw::drawn());
+    DEFERRING.store(adapt.defer(), Relaxed);
+    if let Some(v) = verdict {
+        tracing::info!(
+            ours = v.defer,
+            pairs = v.pairs,
+            ours_better_in = v.wins,
+            score_ours_over_titles = format_args!("{:.3}", v.ratio),
+            "deferred lists (auto): {} translate for the next {} s",
+            if v.defer { "threads of ours" } else { "the title's threads" },
+            adapt::HOLD.as_secs(),
+        );
+    }
 }
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -165,10 +211,20 @@ impl Front {
             inner.chunks.push_back(words);
             !std::mem::replace(&mut inner.scheduled, true)
         };
-        if schedule {
-            held(&READY).push_back(recording.clone());
-            WORK.notify_one();
+        if !schedule {
+            // A thread (of ours, or the title's) is on it and takes this
+            // chunk too, in order.
+            return;
         }
+        // Not deferring: translated here, at once, as without the deferral
+        // ([`adapt`]). Not while this thread rewrites a global table: the
+        // translation would wait for the rewrite it is inside.
+        if !deferring() && !REWRITING_HERE.get() {
+            recording.clone().run_guarded();
+            return;
+        }
+        held(&READY).push_back(recording.clone());
+        WORK.notify_one();
     }
 
     fn close(&mut self) {
@@ -398,7 +454,7 @@ fn start() {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
         }
     }
-    tracing::info!(threads = n, "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1)");
+    tracing::info!(threads = n, "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)");
 }
 
 /// The front of a title list whose calls are written down.
@@ -502,8 +558,22 @@ thread_local! {
 /// A rewrite of a global table under way: no draw reads one.
 pub(crate) struct Rewriting(#[allow(dead_code)] Vec<std::sync::RwLockWriteGuard<'static, ()>>);
 
+thread_local! {
+    /// This thread holds a [`Rewriting`]: what it hands over goes to threads
+    /// of ours, whatever [`adapt`] says.
+    static REWRITING_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Drop for Rewriting {
+    fn drop(&mut self) {
+        REWRITING_HERE.set(false);
+    }
+}
+
 fn rewriting() -> Rewriting {
-    Rewriting(REWRITE.iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())).collect())
+    let held = Rewriting(REWRITE.iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())).collect());
+    REWRITING_HERE.set(true);
+    held
 }
 
 /// Around a draw's reading of the global tables (`crate::draw`), with
