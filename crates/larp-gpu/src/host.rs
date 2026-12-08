@@ -16930,6 +16930,19 @@ impl Host {
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
+            // Local change: under Streamline's frame generation, the player
+            // and the interface as this frame has them, for every generated
+            // frame to keep (`crate::fgmask`).
+            if streamline {
+                let ui = over.first();
+                let (there, from) = match ui {
+                    Some(plane) => crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE),
+                    None => (Vec::new(), Vec::new()),
+                };
+                crate::barriers::record_textures(list, &there);
+                crate::fgmask::record(self, list, &back, ui.map(|plane| (&plane.0.texture, plane.1)));
+                crate::barriers::record_textures(list, &from);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             // Local change: the back buffer is drawn into only once the
