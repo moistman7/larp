@@ -65,6 +65,16 @@ const S_NOP: u32 = 0xBF80_0000;
 /// by way of the gimzzy 3.0.0 build (local change).
 const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
 
+/// `LARP_NO_VIGNETTE=1`, local change: the vignette in CS_ComputeLuminanceBilateralGrid
+/// (fd055897, 2816 bytes), the local-exposure grid built from the colour the composite sees.
+/// Its mask's blend toward another image is drawn at the strength of the dword at 0x2c (s98):
+/// `s_cmp_lg_u32 s98, 0` at 0x15c sets s[94:95], which the mask's code at 0x444 is skipped
+/// without. Made `s_cmp_lg_u32 0, 0`: the path the title itself takes with a strength of 0,
+/// as [`NO_VIGNETTE`] makes the composite's, so the composite's luminance finds its own bin.
+/// Kept apart from [`NO_VIGNETTE`], whose entries are counted twelve programs at a time.
+const NO_VIGNETTE_GRID: &[Code] =
+    &[Code { len: 2816, fnv: 0x7ebe_ae6e_3b6b_3fc3, from: 0x15c, to: 0x160, every_host: true, words: &[0xBF07_8080] }];
+
 /// `LARP_NO_SCREEN_GRADIENT=1`: entries of [`CODE`]'s kind that leave out the title's screen
 /// gradient (the dark top and bottom edges) in the twelve composite programs and in the
 /// local-exposure grid built from the same colour; see the file. Off, they apply to no program,
@@ -152,9 +162,11 @@ pub fn no_vignette_summary() -> Option<String> {
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let opt_in: &[Code] = if no_vignette() { NO_VIGNETTE } else { &[] };
+    let grid: &[Code] = if no_vignette() { NO_VIGNETTE_GRID } else { &[] };
     let no_gradient: &[Code] = if no_screen_gradient() { NO_SCREEN_GRADIENT } else { &[] };
     CODE.iter()
         .chain(opt_in)
+        .chain(grid)
         .chain(no_gradient)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
