@@ -2544,7 +2544,7 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
         return;
     };
-    if std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "1") {
+    if larp_core::switch::on("LARP_TURN_LIMIT") {
         tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
         return;
     }
