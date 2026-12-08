@@ -372,20 +372,24 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
-        // A merge keeps `prev`'s place in the order ([`SEQ`]), so only when
-        // no copy (of the feed or of a shard) was numbered since it.
-        if let Some(prev) = self.queued.last_mut()
-            && prev.seq + 1 == SEQ.load(Ordering::Relaxed)
-            && prev.buffer == buffer
-            && let Some(merged_len) =
-                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
-        {
-            prev.len = merged_len;
-            prev.pieces += 1;
+        let seq = next_seq();
+        let merged = merge_if_next(&mut self.queued, seq, |q| q.seq, |prev| {
+            if prev.buffer == buffer
+                && let Some(merged_len) =
+                    can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+            {
+                prev.len = merged_len;
+                prev.pieces += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if merged {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { seq, buffer, offset, arena, at, len, pieces: 1 });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -442,6 +446,21 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn next_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Merges a copy numbered `seq` into `queue`'s last copy (`merge`, which
+/// changes it only when it returns true) when `seq` directly follows that
+/// copy's number: a merged copy keeps the earlier number, so it may merge only
+/// when no copy anywhere was numbered between the two. `seq` must be taken
+/// with [`next_seq`] before the call, not read from [`SEQ`]: the reservation is
+/// one atomic step in the counter's order, where a load could miss a number
+/// another shard took just before and let a later copy jump ahead of it.
+/// False when not merged; the caller then queues the copy under `seq`.
+fn merge_if_next<T>(queue: &mut [T], seq: u64, seq_of: impl Fn(&T) -> u64, merge: impl FnOnce(&mut T) -> bool) -> bool {
+    match queue.last_mut() {
+        Some(prev) if seq_of(prev) + 1 == seq => merge(prev),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -598,20 +617,26 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                         let generation = GENERATION.load(Ordering::Relaxed) & 1;
                         writing[generation].fetch_add(1, Ordering::AcqRel);
                         let (at, len) = ((a - start) as u64, (b - a) as u64);
-                        // Merged into this shard's last copy as `Feed::push_queued` merges: only
-                        // when no copy anywhere was numbered since it, so the order holds. A copy
-                        // still in this queue was queued in this generation (a submission takes
-                        // the queue and moves the generation with this lock held).
-                        if let Some(prev) = s.queued.last_mut()
-                            && prev.seq + 1 == SEQ.load(Ordering::Relaxed)
-                            && prev.buffer == buffer
-                            && let Some(merged) =
-                                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
-                        {
-                            prev.len = merged;
-                            prev.pieces += 1;
-                        } else {
-                            s.queued.push(Queued { seq: next_seq(), buffer, offset, arena, at, len, pieces: 1 });
+                        // Merged into this shard's last copy as `Feed::push_queued` merges (see
+                        // `merge_if_next`). A copy still in this queue was queued in this
+                        // generation (a submission takes the queue and moves the generation with
+                        // this lock held).
+                        let seq = next_seq();
+                        let merged = merge_if_next(&mut s.queued, seq, |q| q.seq, |prev| {
+                            if prev.buffer == buffer
+                                && let Some(merged) = can_coalesce_span(
+                                    prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len,
+                                )
+                            {
+                                prev.len = merged;
+                                prev.pieces += 1;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if !merged {
+                            s.queued.push(Queued { seq, buffer, offset, arena, at, len, pieces: 1 });
                         }
                         pending[n] = Some(Pending { src: a, dst: data, len: b - a, writer: &writing[generation] });
                         n += 1;
@@ -2613,6 +2638,67 @@ mod tests {
         let mut card = [0u8; 64];
         apply(&mut card, &drained);
         assert_eq!(card, expected);
+    }
+
+    /// A copy as the merge sees it: its number, where it lands on the card
+    /// and its bytes (a merge appends the next copy's bytes).
+    #[derive(Clone, Debug)]
+    struct Run {
+        seq: u64,
+        at: usize,
+        bytes: Vec<u8>,
+    }
+
+    /// Queues `bytes` at `at` into `queue` under `seq` as the feed and the
+    /// shards do: merged into the last copy when it touches it and `seq`
+    /// directly follows its number.
+    fn queue_run(queue: &mut Vec<Run>, seq: u64, at: usize, bytes: &[u8]) -> bool {
+        let merged = merge_if_next(queue, seq, |r| r.seq, |prev| {
+            if prev.at + prev.bytes.len() == at {
+                prev.bytes.extend_from_slice(bytes);
+                true
+            } else {
+                false
+            }
+        });
+        if !merged {
+            queue.push(Run { seq, at, bytes: bytes.to_vec() });
+        }
+        merged
+    }
+
+    /// The race in vanya890's review on #3859, in both interleavings and with
+    /// no threads: shard 1 holds A; a copy C that touches A and another
+    /// shard's copy B over the same card bytes take their numbers in one order
+    /// or the other before either is queued. C merges into A only when it was
+    /// numbered first, and either way the card ends with the bytes of the copy
+    /// numbered last, as if the copies were applied one by one in number order.
+    #[test]
+    fn a_merge_never_puts_a_copy_ahead_of_one_numbered_before_it() {
+        for c_first in [true, false] {
+            let mut one = Vec::new();
+            let mut two = Vec::new();
+            // Numbers as `next_seq` would hand them out, kept local: other tests take
+            // from `SEQ` in parallel.
+            let a = 0;
+            assert!(!queue_run(&mut one, a, 0, &[1; 8]));
+            let (c, b) = if c_first { (1, 2) } else { (2, 1) };
+            // Both queue only once both numbers are taken, B first: C's thread was the
+            // slower to reach its shard's lock.
+            assert!(!queue_run(&mut two, b, 8, &[2; 8]));
+            assert_eq!(queue_run(&mut one, c, 8, &[3; 8]), c_first, "C merges into A only when numbered next after it");
+
+            let mut drained = one;
+            merge_in_seq(&mut drained, [two], |r| r.seq);
+            assert!(drained.windows(2).all(|w| w[0].seq < w[1].seq));
+            let mut card = [0u8; 16];
+            for r in &drained {
+                card[r.at..r.at + r.bytes.len()].copy_from_slice(&r.bytes);
+            }
+            let last = if c_first { 2 } else { 3 };
+            assert_eq!(card[..8], [1; 8]);
+            assert_eq!(card[8..], [last; 8], "c_first {c_first}: the copy numbered last must win");
+        }
     }
 
     /// Threads numbering their copies under their own shard's lock, as
