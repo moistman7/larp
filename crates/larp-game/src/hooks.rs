@@ -1308,6 +1308,15 @@ pub struct Hooks {
     pub weather: Option<Weather>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// Local change (from SAS CNF LARP LAUNCHER 1.4.2, SASKOMANDO, GPL-3.0):
+    /// the jump to where the title turns the last frame's camera towards
+    /// this one when the turn between them is above a rate (about 330
+    /// degrees a second) times the frame's time. The motion vectors are made
+    /// from that last camera, so a fast turn's are far too short (at 30
+    /// degrees a frame 105 pixels where 530 are true), and the upscaler and
+    /// frame generation draw things twice and break up what the camera
+    /// follows. Made nops of its length: the way of a slow turn.
+    pub turn_limit: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2033,6 +2042,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    // ja +326h becomes nops.
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
