@@ -110,6 +110,181 @@ fn normalized_quotients_are_nearest_for_every_code() {
     }
 }
 
+/// Synthetic 1-thread GFX10 compute shader that stores the console 6+2 byte in
+/// root constant `s0` to two 2D UAV descriptors from table `user_data = 5`,
+/// `slot = 1`: dword 80 (Atlas A, `+0x140`) and dword 88 (Atlas B, `+0x160`),
+/// at pixel `(s1, s2)`.
+fn shadow_atlas_store_program() -> crate::native::NativeProgram {
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+    const fn s_load_dwordx8(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25 | (byte_off & 0x1F_FFFF),
+        ]
+    }
+    const fn v_mov_b32(vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | 0x001 << 9 | (src0 as u32 & 0x1FF)
+    }
+    const fn image_store_2d(vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | 0x08 << 18 | 1 << 12 | 0xF << 8 | 1 << 3,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    let mut words = vec![
+        s_mov_b32(6, 5),    // table base s5 -> even pair s[6:7]
+        s_mov_b32(7, 0x80), // high word = 0
+    ];
+    words.extend_from_slice(&s_load_dwordx8(8, 6, 80 * 4)); // Atlas A (+0x140)
+    words.extend_from_slice(&s_load_dwordx8(16, 6, 88 * 4)); // Atlas B (+0x160)
+    for dst in 0..4u8 {
+        words.push(v_mov_b32(dst, 0)); // v[0:3] = s0 (console 6+2 byte)
+    }
+    words.push(v_mov_b32(4, 1)); // v4 = s1 (coord x)
+    words.push(v_mov_b32(5, 2)); // v5 = s2 (coord y)
+    words.extend_from_slice(&image_store_2d(0, 4, 8)); // Atlas A
+    words.extend_from_slice(&image_store_2d(0, 4, 16)); // Atlas B
+    words.push(S_ENDPGM);
+
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 5,
+                slot: 1,
+            },
+        ],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 80,
+                lower_bound: 43,
+                stride: 4,
+                dwords: 8,
+                user_data: 5,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 88,
+                lower_bound: 44,
+                stride: 4,
+                dwords: 8,
+                user_data: 5,
+                slot: 1,
+            },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: 6 << 1, threads: [1, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+fn lower_shadow_atlas_store(target: Option<(u8, u32)>) -> super::lower::Lowered {
+    use super::by_hash::{Lowering, enter_lowering};
+    use crate::{io, ir, resource, structure};
+
+    let native = shadow_atlas_store_program();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let _lowering = enter_lowering(Lowering {
+        linear_shadow_atlas_b: target,
+        ..Lowering::default()
+    });
+    super::lower::lower(&super::lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower")
+}
+
+/// Only the targeted Atlas B table UAV (`user_data = 5`, dword `88`) triggers
+/// linear repacking; Atlas A (dword `80`) and unrelated table slots or user-data
+/// indices stay untouched, and the emitted LLVM IR evaluates bit-exact across
+/// all 256 console 6+2 input bytes.
+#[test]
+fn linear_shadow_atlas_b_repacks_only_matching_uav_slot() {
+    let baseline = lower_shadow_atlas_store(None);
+    assert!(baseline.shadow_atlas_b_repacks.is_empty());
+    assert_eq!(baseline.texture_store_eval.len(), 2);
+    for (vals, _) in &baseline.texture_store_eval {
+        for b in 0..=255u32 {
+            assert_eq!(vals[b as usize], b);
+        }
+    }
+
+    let repacked = lower_shadow_atlas_store(Some((5, 88)));
+    assert_eq!(repacked.shadow_atlas_b_repacks, vec![(5, 88)]);
+    assert_ne!(repacked.dxil, baseline.dxil);
+    assert_eq!(repacked.texture_store_eval.len(), 2);
+    let (atlas_a, _) = &repacked.texture_store_eval[0];
+    let (atlas_b, shared_b) = &repacked.texture_store_eval[1];
+    assert!(*shared_b, "replicated Atlas B channels should share one repack sequence");
+    for b in 0..=255u32 {
+        assert_eq!(atlas_a[b as usize], b, "Atlas A byte {b} modified");
+        let s = b & 63;
+        let want = (((s * s + 31) / 63) << 2) | ((b >> 6) & 3);
+        assert_eq!(atlas_b[b as usize], want, "Atlas B byte {b:#04x}");
+    }
+    // Consumer contract directly on the lowered IR output: TL_PS_* reads Atlas B
+    // linearly via `byte / 255.0`, matching constant tiles while preserving class.
+    for cls in 0..4u32 {
+        let mut prev = 0u32;
+        for s in 0..=63u32 {
+            let out = atlas_b[((cls << 6) | s) as usize];
+            assert_eq!(out & 3, cls);
+            assert!(out >= prev);
+            prev = out;
+        }
+        assert!(atlas_b[(cls << 6) as usize] <= 3);
+        assert!(atlas_b[((cls << 6) | 63) as usize] >= 252);
+    }
+    // Mid-penumbra v = 0.25 -> console sqrt code s = round(63 * 0.5) = 32:
+    // linear repack reads ~0.251 (vs 0.502 if sqrt(v) were kept in bits [7:2]).
+    assert!((atlas_b[32] as f32 / 255.0 - 0.25).abs() < 0.01);
+    #[cfg(windows)]
+    if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+        let mut copy = repacked.dxil.clone();
+        v.validate(&mut copy).expect("repacked DXIL validation failed");
+    }
+
+    for non_match in [Some((5, 84)), Some((4, 88))] {
+        let other = lower_shadow_atlas_store(non_match);
+        assert!(other.shadow_atlas_b_repacks.is_empty(), "unexpected repack for {non_match:?}");
+        assert_eq!(other.dxil, baseline.dxil, "DXIL changed for non-matching {non_match:?}");
+    }
+}
+
 #[cfg(windows)]
 mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
