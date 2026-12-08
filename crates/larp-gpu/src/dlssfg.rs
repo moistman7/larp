@@ -2624,6 +2624,7 @@ pub(crate) fn present(
         m.each = each;
         m.current = true;
     }
+    crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
