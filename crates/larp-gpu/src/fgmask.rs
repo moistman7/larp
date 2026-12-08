@@ -46,7 +46,7 @@ cbuffer Params : register(b0) {
     float far_plane;
     float near_m;
     float slow_px;
-    uint flags;           // 1 depth inverted, 2 an interface plane, 4 tint
+    uint flags;           // 1 depth inverted, 2 an interface plane, 4 tint, 8 test (left half kept, blue)
     float reach_px;
 };
 struct Corner {
@@ -79,6 +79,7 @@ float4 kept(Corner c) : SV_Target {
     float2 uv = saturate(c.uv);
     int2 at = int2(uv * size);
     float4 colour = picture.Load(int3(min(at, int2(size) - 1), 0));
+    if ((flags & 8u) != 0u && uv.x < 0.5) return float4(lerp(colour.rgb, float3(0.0, 0.0, 1.0), 0.5), 1.0);
     float keep = 0.0;
     if ((flags & 2u) != 0u) {
         uint w, h;
@@ -129,6 +130,9 @@ enum Mode {
     Off,
     On,
     Show,
+    /// The left half kept whatever it is (tinted blue), the right as `Show`:
+    /// whether Streamline shows the layer at all, and the mask.
+    Test,
 }
 
 fn mode() -> Mode {
@@ -137,6 +141,7 @@ fn mode() -> Mode {
         let mode = match std::env::var("LARP_FG_KEEP_PLAYER").ok().as_deref().map(str::trim) {
             Some("0" | "off" | "false" | "no") => Mode::Off,
             Some("show") => Mode::Show,
+            Some("test") => Mode::Test,
             _ => Mode::On,
         };
         tracing::info!(
@@ -144,6 +149,7 @@ fn mode() -> Mode {
                 Mode::Off => "off",
                 Mode::On => "on",
                 Mode::Show => "on, tinted red",
+                Mode::Test => "test: left half kept (blue), right half the mask (red)",
             },
             near_m = NEAR_M,
             slow_px = SLOW_PX,
@@ -399,7 +405,30 @@ pub(crate) fn record(
     if !(near > 0.0 && far > near) {
         return;
     }
-    let flags = u32::from(inputs.depth_inverted) | if ui.is_some() { 2 } else { 0 } | if mode == Mode::Show { 4 } else { 0 };
+    let flags = u32::from(inputs.depth_inverted)
+        | if ui.is_some() { 2 } else { 0 }
+        | if matches!(mode, Mode::Show | Mode::Test) { 4 } else { 0 }
+        | if mode == Mode::Test { 8 } else { 0 };
+    {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                depth = depth_desc.Format.0,
+                depth_viewed = viewed(depth_desc.Format).0,
+                vectors = vectors_desc.Format.0,
+                vectors_viewed = viewed(vectors_desc.Format).0,
+                window = back_desc.Format.0,
+                render = ?inputs.render,
+                vectors_size = ?inputs.vectors_size,
+                to_window = ?to_window,
+                near,
+                far,
+                depth_inverted = inputs.depth_inverted,
+                interface_plane = ui.is_some(),
+                "frame generation: keeping the player: first layer drawn"
+            );
+        }
+    }
     let constants: [u32; CONSTANTS] = [
         size[0].to_bits(),
         size[1].to_bits(),
