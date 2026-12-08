@@ -501,6 +501,8 @@ pub(super) fn restart() -> bool {
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
+    // Saves still being written finish before the new run reads them.
+    crate::modules::xgamesave::written();
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
