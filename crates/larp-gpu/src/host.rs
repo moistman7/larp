@@ -20389,6 +20389,8 @@ mod safe_stamp_tests {
                     presenter: Mutex::new(None),
                     pix_queue_events: [Mutex::default(), Mutex::default()],
                     adapter: None,
+                    neutral: OnceLock::new(),
+                    neutral_init: Mutex::new(()),
                 });
                 let submitted_ptr = (&raw const host.submitted) as usize;
                 graphics_state.lock().unwrap_or_else(|e| e.into_inner()).submitted_ptr = submitted_ptr;
