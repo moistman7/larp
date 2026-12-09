@@ -43,6 +43,37 @@ struct Clock {
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// The title's frame-rate cap as the least frame interval, in microseconds
+/// (0: none known). The title makes the interval it asks for from the cap
+/// and the output's refresh, and ours is one mode of 60 Hz (`dxgi.rs`): a
+/// cap of 40, which 60 Hz does not divide, came out as frames 16.7 ms
+/// apart (one run on a 164 Hz screen: 54 frames a second with the cap at
+/// 40). The cap is held here instead, as a floor under the title's own
+/// interval, so a longer one it asks for (30 a second) still stands.
+static CAP_US: AtomicU64 = AtomicU64::new(0);
+
+/// The frame-rate cap the title's settings now hold, in frames a second
+/// (`larp_hle::settings` at every apply); 0 or less: none.
+pub fn set_cap(fps: f64) {
+    let us = cap_us(fps);
+    if CAP_US.swap(us, Ordering::Relaxed) != us {
+        tracing::info!(fps, us, "frame interval: the frame-rate cap keeps frames at least this far apart");
+    }
+}
+
+fn cap_us(fps: f64) -> u64 {
+    if fps.is_finite() && fps >= 1.0 { (1_000_000.0 / fps).round() as u64 } else { 0 }
+}
+
+/// The interval frames are paced at when the title asks for `asked`.
+fn paced(asked: Duration) -> Duration {
+    paced_with(asked, CAP_US.load(Ordering::Relaxed))
+}
+
+fn paced_with(asked: Duration, cap_us: u64) -> Duration {
+    if cap_us == 0 || asked == UNPACED { asked } else { asked.max(Duration::from_micros(cap_us)) }
+}
+
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -73,7 +104,7 @@ pub(crate) extern "system" fn set_interval(
     *clock = Some(Clock {
         gameplay_interval: interval,
         start: Instant::now(),
-        interval: if menu_open { UNPACED } else { interval },
+        interval: if menu_open { UNPACED } else { paced(interval) },
         first,
     });
     S_OK
@@ -118,7 +149,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         first: 0,
     });
     if let Some(menu_open) = menu_open {
-        let interval = if menu_open { UNPACED } else { c.gameplay_interval };
+        let interval = if menu_open { UNPACED } else { paced(c.gameplay_interval) };
         if c.interval != interval {
             c.first = LAST.iter().map(|last| last.load(Ordering::Relaxed)).max().unwrap_or(0);
             c.start = Instant::now();
@@ -242,4 +273,36 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ASKED_60: Duration = SIXTIETH;
+    const ASKED_30: Duration = Duration::from_micros(33_333);
+
+    #[test]
+    fn a_cap_of_40_paces_frames_25_ms_apart_when_the_title_asks_for_60() {
+        assert_eq!(paced_with(ASKED_60, cap_us(40.0)), Duration::from_micros(25_000));
+    }
+
+    #[test]
+    fn a_longer_interval_the_title_asks_for_stands() {
+        assert_eq!(paced_with(ASKED_30, cap_us(40.0)), ASKED_30);
+        assert_eq!(paced_with(ASKED_30, cap_us(60.0)), ASKED_30);
+    }
+
+    #[test]
+    fn caps_of_30_and_60_change_nothing() {
+        assert_eq!(paced_with(ASKED_30, cap_us(30.0)), ASKED_30);
+        assert_eq!(paced_with(ASKED_60, cap_us(60.0)), ASKED_60);
+    }
+
+    #[test]
+    fn no_cap_and_the_unpaced_menu_are_left_alone() {
+        assert_eq!(paced_with(ASKED_60, cap_us(0.0)), ASKED_60);
+        assert_eq!(paced_with(ASKED_60, cap_us(f64::NAN)), ASKED_60);
+        assert_eq!(paced_with(UNPACED, cap_us(40.0)), UNPACED);
+    }
 }

@@ -1257,6 +1257,15 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
         }
+        // The cap the block now holds, ours or the title's, paces the frames
+        // (`larp_gpu::frame::set_cap`: 40 is not a step of the 60 Hz the
+        // title is shown).
+        if o.def.key == "frame_rate" {
+            // SAFETY: the caller's block.
+            if let Some(cap) = unsafe { get(block, o.def.target) } {
+                larp_gpu::frame::set_cap(cap);
+            }
+        }
     }
     if first {
         println!(
