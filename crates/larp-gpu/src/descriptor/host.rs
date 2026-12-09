@@ -4077,8 +4077,10 @@ pub(crate) mod texture_check {
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
     const TEXTURE2D: u32 = 4;
     let is_2d = match view {
-        View::Shader(_, Some(desc)) => desc[1] == TEXTURE2D,
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1] == TEXTURE2D,
+        View::Shader(_, Some(desc)) => desc[1] == TEXTURE2D && grey_reads_right(desc[0]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            desc[1] == TEXTURE2D && grey_reads_right(if desc[0] != 0 { desc[0] } else { resource[8] })
+        }
         _ => false,
     };
     if !is_2d {
@@ -4104,6 +4106,28 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static 
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "neutral");
     Some(texture)
+}
+
+/// Whether a view of DXGI `format` may read the RGBA8 UNORM grey stand-in:
+/// colour formats the shader reads as normalized values (UNORM / sRGB and
+/// the BC colour blocks, where zeros are the green of YCoCg and two-channel
+/// normals). Float, integer, depth, typeless and unnamed (0) formats keep
+/// the null view's zeros: a grey there would be data, not a colour.
+fn grey_reads_right(format: u32) -> bool {
+    matches!(
+        format,
+        24 // R10G10B10A2_UNORM
+            | 28 | 29 // R8G8B8A8_UNORM(_SRGB)
+            | 49 // R8G8_UNORM
+            | 61 // R8_UNORM
+            | 71 | 72 // BC1
+            | 74 | 75 // BC2
+            | 77 | 78 // BC3
+            | 80 // BC4_UNORM
+            | 83 // BC5_UNORM
+            | 87 | 88 | 91 | 93 // B8G8R8A8 / B8G8R8X8 (_SRGB)
+            | 98 | 99 // BC7
+    )
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
