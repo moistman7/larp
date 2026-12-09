@@ -13566,19 +13566,20 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            // A point sampler of the console with its truncation bit clear (word 0, bit 27)
-            // rounds the scaled coordinate to nearest-even on a 1/64 grid of a texel, then
-            // drops the fraction (Mesa's RADV reads the bit so, commit 58f25098); the host's
-            // (D3D's) truncates. So a coordinate up to 1/128 of a texel below an edge reads
-            // the texel after the edge there and the one before it here, and on NVIDIA so does
-            // u = n * (1 / w) a few ULPs above an edge: the title's shadow min/max mips read
-            // their 2x2 blocks at such corners (`CS_MinMaxGenerateMipMaps`), and the sun
-            // shadow's tile classifier, reading blocks one texel off, called 16x16 tiles of
-            // lit ground shadowed. So the coordinates move up by half that grid step, 1/128 of
-            // a texel of the level the host reads: rounding, then truncating. A coordinate
-            // further than that below an edge reads what it read before. Unnormalised
-            // coordinates, implicit levels, gathers, and samplers from the heap or chosen by
-            // control flow still truncate.
+            // A point sampler of the console with its truncation bit clear (word 0, bit 27) rounds
+            // the scaled coordinate to nearest-even on a grid of a texel, then drops the fraction
+            // (Mesa's RADV reads the bit so, commit 58f25098); the host's (D3D's) truncates. The
+            // grid is 1/256 of a texel, D3D's 8 subtexel bits, as read back from PC RDNA2 (gfx1036)
+            // point samples: (5 - 1/128) / 32 reads texel 4 there, which a 1/64 grid would round to
+            // 5. So a coordinate up to 1/512 of a texel below an edge reads the texel after the
+            // edge there and the one before it here, and on NVIDIA so does u = n * (1 / w) a few
+            // ULPs above an edge: the title's shadow min/max mips read their 2x2 blocks at such
+            // corners (`CS_MinMaxGenerateMipMaps`), and the sun shadow's tile classifier, reading
+            // blocks one texel off, called 16x16 tiles of lit ground shadowed. So the coordinates
+            // move up by half that grid step, 1/512 of a texel of the level the host reads:
+            // rounding, then truncating. A coordinate further than that below an edge reads what it
+            // read before. Unnormalised coordinates, implicit levels, gathers, and samplers from
+            // the heap or chosen by control flow still truncate.
             if op == 62
                 && !*unorm
                 && kind != 5
@@ -13624,7 +13625,7 @@ impl<'a> Lower<'a> {
                     self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
                 };
                 let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-                let step = self.s.m.f32((1.0f32 / 128.0).to_bits());
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
                 for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
                     let n = self.s.m.extract(c, d, k as u32);
                     let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);

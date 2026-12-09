@@ -878,11 +878,11 @@ mod gpu {
     }
 
     /// A point sample through an immediate sampler whose truncation bit is clear reads the
-    /// texel the console's does (rounded to a 1/64 grid of a texel, ties to even, then
+    /// texel the console's does (rounded to a 1/256 grid of a texel, ties to even, then
     /// truncated): at u = n * (1 / w), the corners the title's shadow min/max mips read (the
-    /// host read n - 1 there for most n on NVIDIA), and 1/256 and 1/64 of a texel below each
+    /// host read n - 1 there for most n on NVIDIA), and 1/1024 and 1/256 of a texel below each
     /// edge (texel n and n - 1; any truncating host, WARP too, reads n - 1 at the first without
-    /// the move). Each at the level the host reads: named, with the sampler's bias, within the
+    /// the move, and a step of 1/128 reads n at the second). Each at the level the host reads: named, with the sampler's bias, within the
     /// sampler's levels, and within a view of fewer levels.
     #[test]
     fn point_samples_on_a_texel_edge_read_the_texel_after_it() {
@@ -921,13 +921,13 @@ mod gpu {
             let cases: Vec<_> = (0..width)
                 .map(|n| case(n as f32 * (1.0 / w)))
                 .chain((1..width).flat_map(|n| {
-                    [case((n as f32 - 1.0 / 256.0) / w), case((n as f32 - 1.0 / 64.0) / w)]
+                    [case((n as f32 - 1.0 / 1024.0) / w), case((n as f32 - 1.0 / 256.0) / w)]
                 }))
                 .collect();
             run_cases_with(&shader, &cases, Some(typed), |backend, [u, ..], got| {
                 let u = f32::from_bits(u);
                 let scaled = f64::from(u) * f64::from(width);
-                let texel = ((scaled * 64.0).round_ties_even() / 64.0).floor() as f32;
+                let texel = ((scaled * 256.0).round_ties_even() / 256.0).floor() as f32;
                 if got != texel.to_bits() {
                     wrong.push(format!("{backend}: lod={lod} bias={bias}/256 range={min_mip}..{max_mip} mip={mip} u={u}: read {}, expected {texel}", f32::from_bits(got)));
                 }
