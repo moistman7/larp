@@ -1893,7 +1893,7 @@ struct Picks {
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    by_watch: Watches,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1902,6 +1902,78 @@ struct Picks {
     spans: crate::host::FastMap<usize, Span>,
     /// The slots whose view reads a copy.
     views: u32,
+}
+
+/// The slots of [`Picks`] by the range of title memory each watches, kept
+/// so that the ranges a change meets are found without a look at every
+/// range: a pass has some twenty changes to find among some 85,000 ranges,
+/// and asking each range in turn was 5 ms of every frame on the thread
+/// that records the frame's first list with such a shader.
+///
+/// Ranges of up to [`Watches::LONG`] bytes are in order by where they
+/// begin, so those that meet a change begin in a window before its end;
+/// the few longer ones are asked each.
+#[derive(Default)]
+struct Watches {
+    short: std::collections::BTreeMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    long: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+}
+
+impl Watches {
+    const LONG: u64 = 1 << 20;
+
+    fn is_long((start, end): (u64, u64)) -> bool {
+        end.saturating_sub(start) > Self::LONG
+    }
+
+    fn insert(&mut self, watch: (u64, u64), slot: u32) {
+        if Self::is_long(watch) {
+            self.long.entry(watch).or_default().insert(slot);
+        } else {
+            self.short.entry(watch).or_default().insert(slot);
+        }
+    }
+
+    fn remove(&mut self, watch: (u64, u64), slot: u32) {
+        if Self::is_long(watch) {
+            if let Some(at) = self.long.get_mut(&watch) {
+                at.remove(&slot);
+                if at.is_empty() {
+                    self.long.remove(&watch);
+                }
+            }
+        } else if let Some(at) = self.short.get_mut(&watch) {
+            at.remove(&slot);
+            if at.is_empty() {
+                self.short.remove(&watch);
+            }
+        }
+    }
+
+    /// The ranges kept.
+    fn len(&self) -> usize {
+        self.short.len() + self.long.len()
+    }
+
+    /// Adds to `slots` the slots of every range that meets one of
+    /// `changes` (as [`joined`] gives them); a slot may be added twice.
+    fn meeting(&self, changes: &[(u64, u64)], slots: &mut Vec<u32>) {
+        for &(from, to) in changes {
+            // A short range that meets `[from, to)` begins before `to` and
+            // less than `LONG` before `from`.
+            let window = (from.saturating_sub(Self::LONG), 0)..(to, 0);
+            for (&(start, end), at) in self.short.range(window) {
+                if meets(&[(from, to)], (start, end)) {
+                    slots.extend(at.iter().copied());
+                }
+            }
+        }
+        for (watch, at) in &self.long {
+            if meets(changes, *watch) {
+                slots.extend(at.iter().copied());
+            }
+        }
+    }
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -1963,12 +2035,7 @@ impl Picks {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
-            at.remove(&slot);
-            if at.is_empty() {
-                self.by_watch.remove(&was.watch);
-            }
-        }
+        self.by_watch.remove(was.watch, slot);
         Some(was)
     }
 
@@ -1986,7 +2053,7 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        self.by_watch.insert(picked.watch, slot);
         self.slots.insert(slot, picked);
     }
 
@@ -4213,12 +4280,7 @@ impl State {
                 }
                 let released = slots.len();
                 if !changes.is_empty() {
-                    let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
+                    picks.by_watch.meeting(&joined(changes), &mut slots);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -7633,6 +7695,61 @@ impl State {
     }
 }
 
+#[cfg(test)]
+mod watches_tests {
+    use super::{Watches, joined, meets};
+
+    /// The slots found for a pass's changes are those the look at every
+    /// range found: ranges short and long, empty ones, ones that touch a
+    /// change at one end only.
+    #[test]
+    fn the_ranges_a_change_meets_are_found_as_by_asking_each() {
+        // A small generator: the same ranges every run.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |most: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % most
+        };
+        let mut watches = Watches::default();
+        let mut all: Vec<((u64, u64), u32)> = Vec::new();
+        for slot in 0..4000u32 {
+            let start = next(64 << 20);
+            let len = match slot % 50 {
+                0 => next(48 << 20),
+                1 => 0,
+                2 => Watches::LONG + slot as u64 % 3 - 1,
+                _ => next(8192),
+            };
+            let watch = (start, start + len);
+            watches.insert(watch, slot);
+            all.push((watch, slot));
+        }
+        // Some leave again, as slots do between passes.
+        for &(watch, slot) in all.iter().filter(|w| w.1 % 7 == 0) {
+            watches.remove(watch, slot);
+        }
+        all.retain(|w| w.1 % 7 != 0);
+        assert!(watches.len() <= all.len() && !watches.long.is_empty() && !watches.short.is_empty());
+        for round in 0..40 {
+            let raw: Vec<(u64, u64)> = (0..1 + round % 30)
+                .map(|_| {
+                    let start = next(64 << 20);
+                    (start, start + next(if round % 4 == 0 { 4 << 20 } else { 4096 }))
+                })
+                .collect();
+            let changes = joined(raw);
+            let mut found = Vec::new();
+            watches.meeting(&changes, &mut found);
+            found.sort_unstable();
+            found.dedup();
+            let mut asked: Vec<u32> = all.iter().filter(|w| meets(&changes, w.0)).map(|w| w.1).collect();
+            asked.sort_unstable();
+            assert_eq!(found, asked, "round {round}");
+        }
+    }
+}
 /// Index counts of the retail interface draws re-placed on the wide canvas: the one that carries the confirmation
 /// backplate's transforms, and the pause header's two backplate passes.
 const CONFIRMATION_BACKPLATE_INDICES: u32 = 90;
