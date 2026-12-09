@@ -651,6 +651,17 @@ struct Voice {
     /// Persistent scratch buffers reused across decoded frames and flushes.
     scratch: Vec<i16>,
     frame_buf: Vec<u8>,
+    /// Within-packet frame index carried between sequential reads of the
+    /// current input buffer. It is keyed on the buffer's address and length,
+    /// not its bytes, so `decode` resets it wherever the input it reads can
+    /// change: exhaustion, the input 0/1 swap, a failed map, a read offset
+    /// below 32 (a fresh buffer), a failed read, and a loop jump. A title that
+    /// rewrote the same input in place and resumed at the exact bit the
+    /// cursor expects, with no swap or exhaustion in between, would not be
+    /// detected; XMA inputs are refilled after the decoder marks them used
+    /// (which resets the cursor), so that is not expected. Any new path that
+    /// changes the input under the same address must reset this too.
+    frame_cursor: xma::PacketCursor,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -860,6 +871,7 @@ impl Xma {
             pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
             scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            frame_cursor: xma::PacketCursor::default(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -1089,12 +1101,14 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
                 voice.pcm.extend(&voice.scratch);
             }
             voice.ended = true;
+            voice.frame_cursor = xma::PacketCursor::default();
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
             return !voice.pcm.is_empty();
         }
         current = 1 - current;
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
     }
@@ -1103,15 +1117,18 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         _ => (context.get(6), context.field(1, 0, 12)),
     };
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
+        voice.frame_cursor = xma::PacketCursor::default();
     }
-    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
+    let Some(frame) = xma::read_frame_into_with_cursor(data, at, &mut voice.frame_buf, &mut voice.frame_cursor) else {
         // This input is used up.
+        voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -1154,6 +1171,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
         voice.skip = context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES;
+        voice.frame_cursor = xma::PacketCursor::default();
     }
     if next == 0 {
         context.set_field(0, 20 + current, 1, 0);
@@ -1937,6 +1955,12 @@ mod tests {
     /// Two packets of three silent mono frames each: a fixed one-subframe
     /// layout, no transmitted coefficients.
     fn silent_stream() -> Vec<u8> {
+        silent_packets(0, 3)
+    }
+
+    /// Two packets of `frames` silent mono frames each, the first beginning
+    /// `first_frame_bit` bits into the payload; frames are 31 bits long.
+    fn silent_packets(first_frame_bit: usize, frames: usize) -> Vec<u8> {
         let mut data = vec![0xffu8; 2 * xma::PACKET_BYTES];
         let mut put = |at: usize, value: u32, width: usize| {
             for i in 0..width {
@@ -1946,9 +1970,9 @@ mod tests {
         };
         for packet in 0..2 {
             let base = packet * xma::PACKET_BYTES * 8;
-            put(base, 3 << 26, 32);
-            for frame in 0..3 {
-                let at = base + 32 + frame * 31;
+            put(base, (frames as u32) << 26 | (first_frame_bit as u32) << 11, 32);
+            for frame in 0..frames {
+                let at = base + 32 + first_frame_bit + frame * 31;
                 put(at, 31, 15); // length
                 put(at + 15, 0b10, 2); // fixed layout, one 512-sample subframe
                 put(at + 17, 0, 8 + 1 + 3 + 2); // gain, no trim, empty subframe
@@ -2121,6 +2145,7 @@ mod tests {
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: true,
             trace: Trace {
@@ -2473,6 +2498,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2632,6 +2658,7 @@ mod tests {
             pcm: VecDeque::new(),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: false,
             trace: Trace {
@@ -2661,6 +2688,69 @@ mod tests {
         assert_eq!(step(second), 2 * subframe, "the loop's first frame");
         // No loops left: both frames whole, and on to the third.
         assert_eq!(step(third), 4 * subframe);
+        ApuFree(input);
+    }
+
+    /// The title refills the same input allocation in place (same address,
+    /// same length) and publishes it as the other input. The refill's first
+    /// frame begins exactly where the frame cursor expects the old stream's
+    /// second frame, so a cursor that survived the swap would carry the old
+    /// index (1 of 2: the packet's last) and jump to the next packet. The
+    /// swap must reset it and read the refill as the stateless walk does.
+    #[test]
+    fn a_refill_of_the_same_allocation_does_not_reuse_the_frame_cursor() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // Both inputs are the same two packets; input 0 valid; 48 kHz mono.
+        context.set(0, 2 | 1 << 20 | 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27 | 2);
+        context.set(2, 32);
+        context.set(5, input_apu);
+        context.set(6, input_apu);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            scratch: Vec::new(),
+            frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        let ring = Mutex::new(Taken::default());
+
+        // The first frame of the old stream: the cursor now expects bit 63
+        // as frame 1 of packet 0.
+        assert!(decode(&mut DecoderContext::new(context, &ring), &mut voice));
+        assert_eq!(context.field(2, 0, 26), 63);
+        assert_ne!(voice.frame_cursor, xma::PacketCursor::default());
+
+        // The title drops input 0, rewrites the allocation in place with two
+        // frames per packet starting at payload bit 31, and publishes input 1.
+        let refill = silent_packets(31, 2);
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(refill.as_ptr(), input.cast(), refill.len()) };
+        context.set_field(0, 20, 2, 0b10);
+        let expected = xma::read_frame(&refill, 63).unwrap();
+        assert_eq!(expected.next, Some(94), "frame 0 of 2: the next one is in this packet");
+
+        assert!(decode(&mut DecoderContext::new(context, &ring), &mut voice));
+        assert_eq!(context.field(4, 31, 1), 1, "swapped to input 1");
+        assert_eq!(Some(context.field(2, 0, 26) as usize), expected.next);
         ApuFree(input);
     }
 
@@ -2912,6 +3002,7 @@ mod tests {
             pcm,
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: xma::PacketCursor::default(),
             skip: 0,
             ended: true,
             trace: Trace {
