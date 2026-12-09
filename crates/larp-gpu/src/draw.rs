@@ -1969,11 +1969,13 @@ impl Watches {
     }
 
     /// The ranges kept.
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.short.len() + self.long.len()
     }
 
     /// Whether no range is kept.
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.len() == 0
     }

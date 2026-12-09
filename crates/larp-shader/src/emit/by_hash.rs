@@ -781,7 +781,7 @@ fn rules_digest_with_scoped(
         any = true;
     }
     // [`LAYER_SCALED`] (local change), by the code as stored
-    for p in &program {
+    if let Some(p) = &program {
         let scaled = layer_scaled(&p.code);
         if !scaled.is_empty() {
             f.u64(3);
