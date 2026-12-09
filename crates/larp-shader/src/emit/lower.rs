@@ -13568,19 +13568,22 @@ impl<'a> Lower<'a> {
             }
             // A point sampler of the console with its truncation bit clear (word 0, bit 27) rounds
             // the scaled coordinate to nearest-even on a grid of a texel, then drops the fraction
-            // (Mesa's RADV reads the bit so, commit 58f25098); the host's (D3D's) truncates. The
-            // grid is 1/256 of a texel, D3D's 8 subtexel bits, as read back from PC RDNA2 (gfx1036)
-            // point samples: (5 - 1/128) / 32 reads texel 4 there, which a 1/64 grid would round to
-            // 5. So a coordinate up to 1/512 of a texel below an edge reads the texel after the
-            // edge there and the one before it here, and on NVIDIA so does u = n * (1 / w) a few
-            // ULPs above an edge: the title's shadow min/max mips read their 2x2 blocks at such
-            // corners (`CS_MinMaxGenerateMipMaps`), and the sun shadow's tile classifier, reading
-            // blocks one texel off, called 16x16 tiles of lit ground shadowed. So the coordinates
-            // move up by half that grid step, 1/512 of a texel of the level the host reads:
-            // rounding, then truncating. A coordinate further than that below an edge reads what it
-            // read before. Unnormalised coordinates, implicit levels, gathers, and samplers from
-            // the heap or chosen by control flow still truncate.
+            // (Mesa's RADV reads the bit so, commit 58f25098); the host's (D3D's) truncates. PC
+            // RDNA2 (gfx1036) point samples read back a grid of 1/256 of a texel, D3D's 8 subtexel
+            // bits: (5 - 1/128) / 32 reads texel 4 there, which a 1/64 grid would round to 5. On
+            // NVIDIA, u = n * (1 / w) a few ULPs above an edge reads the texel before it, where the
+            // console rounds to the one after.
+            //
+            // For the programs `by_hash::ROUNDED_POINT_SAMPLES` names (each entry says which of its
+            // samples read at edges and what the texel before breaks), the coordinates move up by
+            // 1/512 of a texel of the level the host reads, half that grid step. That moves only
+            // coordinates within 1/512 of a texel below an edge, which a rounding grid of 1/256 or
+            // coarser sends to the texel after it; a coordinate further below reads what it read
+            // before. Every other program truncates as the host does: the grid of the console's own
+            // part is not measured. Unnormalised coordinates, implicit levels, gathers, and
+            // samplers from the heap or chosen by control flow are left alone.
             if op == 62
+                && super::by_hash::current_lowering().rounded_points
                 && !*unorm
                 && kind != 5
                 && let Source::Constant(w) = ss
@@ -16054,11 +16057,15 @@ mod int_image_load_tests {
     }
 
     /// An `image_sample_lz` (2D) through an immediate sampler is lowered with one division per
-    /// spatial coordinate (the move toward the texel after an edge) only when the sampler rounds
-    /// its point samples, so on any host, without a GPU.
+    /// spatial coordinate (the move toward the texel after an edge) only in a program
+    /// `by_hash::ROUNDED_POINT_SAMPLES` names and only when the sampler rounds its point samples,
+    /// so on any host, without a GPU.
     #[test]
     fn only_rounding_point_samplers_move_both_coordinates() {
-        let divisions = |word0, word2| {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let divisions = |listed: bool, word0, word2| {
+            let _lowering = enter_lowering(Lowering { rounded_points: listed, ..Lowering::default() });
             let mut sampler = Vec::new();
             for (reg, word) in [(24, word0), (25, 0), (26, word2), (27, 0)] {
                 sampler.extend([s_mov_b32(reg, 0xFF), word]);
@@ -16076,11 +16083,12 @@ mod int_image_load_tests {
             count
         };
         let clamp = 2 | 2 << 3 | 2 << 6;
-        assert_eq!(divisions(clamp, 0), 2);
-        assert_eq!(divisions(clamp | 1 << 27, 0), 0, "truncating sampler");
-        assert_eq!(divisions(clamp, 1 << 20), 0, "linear magnification");
-        assert_eq!(divisions(clamp, 1 << 22), 0, "linear minification");
-        assert_eq!(divisions(clamp, 2 << 26), 0, "linear mip filter");
+        assert_eq!(divisions(true, clamp, 0), 2);
+        assert_eq!(divisions(false, clamp, 0), 0, "program not listed");
+        assert_eq!(divisions(true, clamp | 1 << 27, 0), 0, "truncating sampler");
+        assert_eq!(divisions(true, clamp, 1 << 20), 0, "linear magnification");
+        assert_eq!(divisions(true, clamp, 1 << 22), 0, "linear minification");
+        assert_eq!(divisions(true, clamp, 2 << 26), 0, "linear mip filter");
     }
 
     /// The program's user data and DXIL, lowered with user-data rows adding the host's zero

@@ -886,6 +886,17 @@ mod gpu {
     /// sampler's levels, and within a view of fewer levels.
     #[test]
     fn point_samples_on_a_texel_edge_read_the_texel_after_it() {
+        use super::super::by_hash::{Lowering, set_test_lowering};
+
+        // Lowered as a program `by_hash::ROUNDED_POINT_SAMPLES` names.
+        struct Restore(Option<Lowering>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_test_lowering(self.0);
+            }
+        }
+        let _restore =
+            Restore(set_test_lowering(Some(Lowering { rounded_points: true, ..Lowering::default() })));
         // A 1D row in a 2D texture. Its mips have widths 80, 40 and 20.
         let typed = Typed {
             slot: 1,
