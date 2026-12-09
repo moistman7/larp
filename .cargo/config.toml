@@ -1,3 +1,10 @@
+[build]
+# AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell, AMD Zen and later)
+# everywhere the compiler can use them, as VODKA's release build does.
+# The exe no longer starts on CPUs without AVX2. A RUSTFLAGS variable
+# replaces this list instead of adding to it: pass the flag there too.
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
 [env]
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's
