@@ -2518,6 +2518,13 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             if dred_on() && !has_dred_report(&text) {
                 text.push_str(&host.removal_data(&[]));
             }
+            if !dred_on() {
+                text.push_str(mark_dred_next_start(
+                    crate::pipeline::cache_dir().map(|d| d.as_path()),
+                    std::env::var_os("LARP_D3D12_DRED").is_some(),
+                    on_wine(),
+                ));
+            }
             log_removal_context();
         }
         match host.log_messages() {
@@ -4186,9 +4193,53 @@ fn record_twin_copy(
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
+///
+/// Unset, it is also on for one start after a run whose device was removed
+/// with it off ([`DRED_MARK`], written by [`mark_dred_next_start`]), so a
+/// repeat of the crash names the command that faulted without the user
+/// setting anything. Set to any value, the variable alone decides.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"))
+    *ON.get_or_init(|| {
+        let set = std::env::var_os("LARP_D3D12_DRED").is_some();
+        let mark = crate::pipeline::cache_dir().map(|d| d.join(DRED_MARK));
+        let marked = !set && mark.as_ref().is_some_and(|m| m.exists());
+        if marked {
+            // One start only: a removal with it on writes no new mark.
+            if let Some(mark) = &mark {
+                let _ = std::fs::remove_file(mark);
+            }
+            tracing::warn!(
+                "device-removed data on for this start: the last run's device was removed without it \
+                 (LARP_D3D12_DRED=0 keeps it off)"
+            );
+        }
+        dred_wanted(set.then(|| larp_core::switch::on("LARP_D3D12_DRED")), marked)
+    })
+}
+
+/// The file in the pipeline cache whose presence turns device-removed data
+/// on for the next start ([`dred_on`]).
+const DRED_MARK: &str = "dred-next-start";
+
+/// [`dred_on`] from `LARP_D3D12_DRED` as read (`None`: unset) and whether
+/// the last run left [`DRED_MARK`].
+fn dred_wanted(switch: Option<bool>, marked: bool) -> bool {
+    switch.unwrap_or(marked)
+}
+
+/// The device was removed with device-removed data off: writes
+/// [`DRED_MARK`] in `dir` so the next start turns it on once, unless
+/// `LARP_D3D12_DRED` is set (the user chose) or the D3D12 is vkd3d-proton
+/// (which has no device-removed data). What the report says of it.
+fn mark_dred_next_start(dir: Option<&std::path::Path>, set: bool, wine: bool) -> &'static str {
+    if set || wine {
+        return "";
+    }
+    match dir.map(|d| std::fs::write(d.join(DRED_MARK), b"")) {
+        Some(Ok(())) => "; the next start turns device-removed data on once, to name the faulting command",
+        _ => "",
+    }
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -20823,6 +20874,39 @@ mod safe_stamp_tests {
             vec![mock_host::QueueOp::Signal(host_cmp_fence, 1, false, 31, true)]
         );
         host.assert_no_unexpected_calls();
+    }
+}
+
+#[cfg(test)]
+mod dred_mark_tests {
+    use super::{DRED_MARK, dred_wanted, mark_dred_next_start};
+
+    /// A set `LARP_D3D12_DRED` decides alone; unset, the last run's mark does.
+    #[test]
+    fn the_switch_wins_and_unset_follows_the_mark() {
+        assert!(dred_wanted(Some(true), false));
+        assert!(!dred_wanted(Some(false), true), "LARP_D3D12_DRED=0 keeps it off after a removal");
+        assert!(dred_wanted(None, true), "one start after a removal without it");
+        assert!(!dred_wanted(None, false));
+    }
+
+    /// A removal with it off leaves the mark, unless the user set the
+    /// switch, the D3D12 is vkd3d-proton, or there is no cache folder.
+    #[test]
+    fn a_removal_without_it_marks_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("larp-dred-mark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join(DRED_MARK);
+
+        assert!(!mark_dred_next_start(Some(&dir), false, false).is_empty());
+        assert!(mark.exists());
+        std::fs::remove_file(&mark).unwrap();
+
+        assert!(mark_dred_next_start(Some(&dir), true, false).is_empty());
+        assert!(mark_dred_next_start(Some(&dir), false, true).is_empty());
+        assert!(mark_dred_next_start(None, false, false).is_empty());
+        assert!(!mark.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
