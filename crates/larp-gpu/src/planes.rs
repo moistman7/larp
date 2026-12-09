@@ -558,8 +558,12 @@ impl Pass {
             device.CreateShaderResourceView(vectors, Some(&view(vectors_viewed)), at(2));
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             let split = self.split.as_ref().zip(layout);
+            if split.is_none() && matches!(layout, Some(Layout::CenterHud(_))) {
+                hud_plane::unmoved();
+            }
             if let Some((split, layout)) = split {
-                split.bind(device, list, &self.root, cpu.ptr, self.step as usize, gpu, layout);
+                let width = plane.GetDesc().Width;
+                split.bind(device, list, &self.root, cpu.ptr, self.step as usize, gpu, layout, width);
             } else {
                 list.SetGraphicsRootSignature(&self.root);
             }
@@ -790,10 +794,14 @@ pub(crate) fn record_moved(
     ui: Frame,
     moved: Option<Moved>,
 ) -> bool {
-    let layout = ui.canvas.and_then(|_| {
+    let layout = ui.canvas.and_then(|canvas| {
         // SAFETY: the source resource is held through the draw.
         let desc = unsafe { plane.GetDesc() };
-        Layout::for_plane((desc.Width, desc.Height), size, blend, ui)
+        let layout = Layout::for_plane((desc.Width, desc.Height), size, blend, ui);
+        if blend && (desc.Width, desc.Height) == (u64::from(canvas.0), canvas.1) && !matches!(layout, Some(Layout::CenterHud(_))) {
+            crate::hud_plane::unmoved();
+        }
+        layout
     });
     record_plane(host, list, back, size, format, plane, viewed, blend, layout, ui.canvas.is_none(), moved)
 }
@@ -1239,6 +1247,15 @@ mod tests {
                 }
                 assert_eq!(pixel(32), [0, 255, 0, 255]);
                 pixels.Unmap(0, None);
+                // The cuts the card found come back once the list has run: 8 of 64 columns, and none once
+                // the blue panel at the left edge keeps every group in place.
+                drop(crate::hud_plane::recorded_into(&list));
+                let shift = crate::hud_plane::backdrop_shift;
+                match submission {
+                    1 | 2 => assert_eq!([shift(0.05), shift(0.14), shift(0.5), shift(0.95)], [Some(0.25), None, None, Some(-0.25)]),
+                    5 => assert_eq!([shift(0.05), shift(0.5), shift(0.95)], [None, None, None]),
+                    _ => {}
+                }
                 if submission < 5 {
                     allocator.Reset().unwrap();
                     list.Reset(&allocator, None).unwrap();

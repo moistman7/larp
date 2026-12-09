@@ -405,6 +405,8 @@ pub(crate) struct State {
     marker_label: Option<crate::world_marker::LabelAnchor>,
     projected_prompt: Option<(usize, crate::world_marker::ProjectedPrompt)>,
     dialog_band: Option<(usize, f32)>,
+    /// The draw being bound is a backdrop whose group the centered split moves ([`State::backdrop`]).
+    backdrop: Option<Backdrop>,
     viewports: Vec<D3D12_VIEWPORT>,
     viewports_set: bool,
     scissors: Vec<RECT>,
@@ -2748,6 +2750,7 @@ impl State {
             marker_label,
             projected_prompt,
             dialog_band,
+            backdrop,
             viewports,
             viewports_set,
             scissors,
@@ -2820,6 +2823,7 @@ impl State {
         *marker_label = None;
         *projected_prompt = None;
         *dialog_band = None;
+        *backdrop = None;
         viewports.reuse();
         *viewports_set = false;
         scissors.reuse();
@@ -6108,7 +6112,9 @@ impl State {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
         };
+        // A backdrop's constants are bound as a copy of their own: none of an earlier build is taken.
         let stands = built.made
+            && self.backdrop.is_none()
             && built.part == self.part
             && built.list == list.id()
             && built.live == self.live.serial()
@@ -6130,6 +6136,7 @@ impl State {
                 _ => 0,
             };
             let from_before = std::mem::take(&mut built.prior)
+                && self.backdrop.is_none()
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
@@ -6225,7 +6232,10 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let backdrop = self.backdrop.is_some_and(|b| {
+                    matches!(crate::descriptor::view(handle(k)), Some(View::Constant(a, s)) if (a, s) == (b.address, b.size))
+                });
+                let entry = match title(k).filter(|_| !backdrop).and_then(|_| bytes_word(list, host, handle(k))) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
@@ -6741,6 +6751,15 @@ impl State {
             }
         };
         let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
+        if let Some(b) = self.backdrop
+            && let Some(View::Constant(address, size)) = &view
+            && (*address, *size) == (b.address, b.size)
+        {
+            let index = self.backdrop_constants(list, host, heap_key, b)?;
+            count(constant_kind);
+            count(constant_made_kind);
+            return constants(index);
+        }
         // A constant view's place, kept: its bytes were asked for when it was
         // made.
         if matches!(view, Some(View::Constant(..)))
@@ -7567,6 +7586,56 @@ impl State {
         Some(data)
     }
 
+    /// A slot of the list's own with a raw view of a copy of `b`'s constants in scratch memory, filled at
+    /// submission (as [`table_constants`] fills) with `b.shift` added to the texgen's u.
+    fn backdrop_constants(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        b: Backdrop,
+    ) -> Option<u32> {
+        let len = b.size as usize;
+        let (buffer, offset, _, to) = list.scratch_view(u64::from(b.size))?;
+        let (to, shift) = (to as usize, b.shift);
+        let from = crate::pieces::readable(b.address, u64::from(b.size), crate::pieces::Reader::Fill) as usize;
+        list.defer_host_read(from as *const u8, len, move || {
+            let _mapped = crate::watch::title_memory_reading(from, len);
+            // SAFETY: `len` bytes of the list's scratch memory, held until its reset.
+            let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, len) };
+            if !crate::safecopy::copy_known(from as *const u8, dst.as_mut_ptr(), len) {
+                dst.fill(0);
+                return;
+            }
+            shift_backdrop(dst, shift);
+        });
+        let index = self.single(heap_key, host)?;
+        host.raw_at(index, &buffer, offset, u64::from(b.size).next_multiple_of(256));
+        Some(index)
+    }
+
+    /// A backdrop drawn on the wide canvas in a group the centered split moves: its constants, to be
+    /// bound with the texgen reading the scene where the group is shown.
+    fn backdrop(&self) -> Option<Backdrop> {
+        if self.target_bounds != Some(crate::world_marker::canvas_size()) {
+            return None;
+        }
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if !pipeline.stages.iter().any(|stage| stage.shader.hash.as_str() == BACKDROP_VERTEX) {
+            return None;
+        }
+        let Root::Table(table) = self.roots_ref(false).first()? else {
+            return None;
+        };
+        let View::Constant(address, size) = crate::descriptor::view(table.checked_add(BACKDROP_TABLE)?)? else {
+            return None;
+        };
+        let bytes = self.ui_constant::<{ BACKDROP_BYTES as usize }>(BACKDROP_TABLE, BACKDROP_BYTES, 0)?;
+        let words = std::array::from_fn(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+        let shift = crate::hud_plane::backdrop_shift(backdrop_origin(words)?)?;
+        Some(Backdrop { address, size, shift })
+    }
+
     /// The single viewport of a draw over the whole wide interface canvas, into a target of the canvas' size.
     fn whole_wide_canvas(&self) -> Option<D3D12_VIEWPORT> {
         let canvas = crate::world_marker::canvas_size();
@@ -7673,7 +7742,9 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
+        self.backdrop = if crate::world_marker::enabled() { self.backdrop() } else { None };
         let ran = !lost && self.prepare(list, true);
+        self.backdrop = None;
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -7774,6 +7845,44 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+}
+
+/// The retail interface's textured vertex shader (VTexTGCxformDither) and its 96 bytes of constants at table
+/// entry 1: words 8-15 the position's clip transform, 16-23 its texgen, u at word 19 for the origin.
+const BACKDROP_VERTEX: &str = "67e814f3c3be6dac";
+const BACKDROP_TABLE: u64 = 8 * 4;
+const BACKDROP_BYTES: u32 = 96;
+const BACKDROP_U: usize = 19;
+
+/// A table constant view of a backdrop draw, bound as a copy with `shift` added to its texgen's u.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Backdrop {
+    address: u64,
+    size: u32,
+    shift: f32,
+}
+
+/// The canvas place of a draw's origin (a part of the width) if its texgen maps every point to its own
+/// screen place: a sample of a screen-sized picture behind it, the blurred scene of a glass panel.
+fn backdrop_origin(w: [f32; 24]) -> Option<f32> {
+    // Coefficients within 1% of the row's scale, places within about 10 pixels of a 5120-wide picture.
+    let row = |(a, b): (f32, f32), (c, d): (f32, f32)| {
+        let tolerance = 0.005 * (c.abs() + d.abs());
+        tolerance > 0.0 && (a - c / 2.0).abs() <= tolerance && (b - d / 2.0).abs() <= tolerance
+    };
+    let place = |a: f32, b: f32| (a - b).abs() <= 0.002;
+    let u = row((w[16], w[17]), (w[8], w[9])) && place(w[19], (w[11] + 1.0) / 2.0);
+    let v = row((w[20], w[21]), (-w[12], -w[13])) && place(w[23], (1.0 - w[15]) / 2.0);
+    (u && v).then_some((w[11] + 1.0) / 2.0)
+}
+
+/// Adds `shift` to the texgen's u in a backdrop's constants (`bytes`, little-endian words).
+fn shift_backdrop(bytes: &mut [u8], shift: f32) {
+    let at = BACKDROP_U * 4;
+    if let Some(word) = bytes.get_mut(at..at + 4) {
+        let u = f32::from_le_bytes(word.try_into().unwrap()) + shift;
+        word.copy_from_slice(&u.to_le_bytes());
     }
 }
 
@@ -7892,6 +8001,37 @@ fn fit_dialog_content(
 #[cfg(test)]
 mod wide_ui_tests {
     use super::*;
+
+    fn words(hex: &str) -> [f32; 24] {
+        let words: Vec<f32> = hex.split(' ').map(|w| f32::from_bits(u32::from_str_radix(w, 16).unwrap())).collect();
+        words.try_into().unwrap()
+    }
+
+    /// The constants of the minimap's glass and of its map picture, as captured at 5120x1440 (retail 1.0.2.1).
+    const GLASS: &str = "347e0000 347e0000 347e0000 00000000 3f800000 3f800000 3f800000 3f800000 362156f6 a9640424 00000000 \
+                         bf67999a 00000000 b69fc23e 00000000 bf4ae758 35a17927 a8e43475 00000000 3d43999a 00000000 \
+                         361fc23f 00000000 3f6582d9";
+    const MAP: &str = "343e8000 343e8000 343e8000 00000000 3f800000 3f800000 3f800000 3f800000 364c02f5 27910c4d 00000000 \
+                       bf67999b 00000000 b6eb9eb2 00000000 bf4ae759 37802cbe 28b64261 00000000 3efffffc 00000000 \
+                       378042c6 00000000 3f000000";
+
+    #[test]
+    fn a_backdrop_is_a_texgen_of_its_own_screen_place_and_a_picture_is_not() {
+        let origin = backdrop_origin(words(GLASS)).unwrap();
+        assert!((origin - 0.0475).abs() < 0.0005, "{origin}");
+        assert_eq!(backdrop_origin(words(MAP)), None);
+    }
+
+    #[test]
+    fn a_moved_backdrop_reads_the_scene_a_band_further_and_keeps_the_rest() {
+        let mut bytes: Vec<u8> = words(GLASS).iter().flat_map(|w| w.to_le_bytes()).collect();
+        let before = bytes.clone();
+        shift_backdrop(&mut bytes, 0.25);
+        let after: Vec<f32> = bytes.chunks(4).map(|w| f32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert!((after[BACKDROP_U] - (words(GLASS)[BACKDROP_U] + 0.25)).abs() < 1e-6);
+        let changed: Vec<usize> = (0..24).filter(|&i| bytes[i * 4..i * 4 + 4] != before[i * 4..i * 4 + 4]).collect();
+        assert_eq!(changed, [BACKDROP_U]);
+    }
 
     #[test]
     fn wide_pause_header_expands_both_backplate_passes_from_the_center() {

@@ -1591,6 +1591,7 @@ impl Presenting {
         let mut panel = None;
         // Local change: on the window's present queue, if it has one.
         let own = crate::presentq::get();
+        let mut cuts = Vec::new();
         let ran = self.run_on(host, CARD_SHOWN, own, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -1648,6 +1649,7 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
+            cuts = crate::hud_plane::recorded_into(list);
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
@@ -1656,6 +1658,9 @@ impl Presenting {
             } else {
                 self.retire(Box::new(panel));
             }
+        }
+        for cuts in cuts {
+            self.retire(Box::new(cuts));
         }
         if ran {
             self.present();

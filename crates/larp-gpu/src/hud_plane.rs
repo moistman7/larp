@@ -1,6 +1,6 @@
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN};
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::hud_layout::{Frame, HudState};
 
@@ -175,6 +175,7 @@ impl Split {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn bind(
         &self,
         device: &ID3D12Device,
@@ -184,6 +185,7 @@ impl Split {
         step: usize,
         gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
         layout: Layout,
+        plane_width: u64,
     ) {
         let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_UINT,
@@ -234,11 +236,28 @@ impl Split {
                 list.SetComputeRoot32BitConstants(1, 3, constants.as_ptr().cast(), 0);
                 list.SetPipelineState(&self.pipeline);
                 list.Dispatch(1, 1, 1);
+                let readback = Readback::take(device, list, layout, plane_width);
+                let read = if readback.is_some() {
+                    D3D12_RESOURCE_STATE_COPY_SOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                };
                 list.ResourceBarrier(&[crate::host::transition(
                     &self.cuts,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    read,
                 )]);
+                if let Some(readback) = readback {
+                    list.CopyBufferRegion(&readback.buffer, 0, &self.cuts, 0, 12);
+                    list.ResourceBarrier(&[crate::host::transition(
+                        &self.cuts,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    )]);
+                    lock(&PENDING).push(readback);
+                } else {
+                    unmoved();
+                }
             }
             list.SetGraphicsRootSignature(root);
             list.SetGraphicsRoot32BitConstants(2, 3, constants.as_ptr().cast(), 0);
@@ -257,9 +276,180 @@ impl Split {
     }
 }
 
+/// Where the centered split last moved the canvas' edge groups: its cuts as parts of the plane's width,
+/// and the band the groups are shown at. The draws of the next frames read it ([`backdrop_shift`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Moved {
+    cuts: [f32; 2],
+    band: [f32; 2],
+}
+
+/// The latest [`Moved`] by the order its present was recorded in (`None`: the canvas was shown unmoved).
+static MOVED: std::sync::Mutex<(u64, Option<Moved>)> = std::sync::Mutex::new((0, None));
+static RECORDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Readback buffers of 12 bytes, free; and the copies recorded into lists not yet sent.
+static SPARE: std::sync::Mutex<Vec<Spare>> = std::sync::Mutex::new(Vec::new());
+static PENDING: std::sync::Mutex<Vec<Readback>> = std::sync::Mutex::new(Vec::new());
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn publish(order: u64, moved: Option<Moved>) {
+    publish_into(&MOVED, order, moved);
+}
+
+fn publish_into(latest: &std::sync::Mutex<(u64, Option<Moved>)>, order: u64, moved: Option<Moved>) {
+    let mut latest = lock(latest);
+    if order > latest.0 {
+        *latest = (order, moved);
+    }
+}
+
+/// The canvas was composed without the centered split, or its cuts cannot be read back: its groups
+/// count as standing where the title drew them.
+pub(crate) fn unmoved() {
+    publish(RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, None);
+}
+
+/// How far the split moves a sample of the scene at `origin` (a part of the canvas' width): a backdrop
+/// drawn there reads the scene where its group is shown. None where the group stays.
+pub(crate) fn backdrop_shift(origin: f32) -> Option<f32> {
+    shift(lock(&MOVED).1?, origin)
+}
+
+/// As `center_hud` composes: the left group at `band[0]` past its place, the right one `1 - band[1]` before it.
+fn shift(moved: Moved, origin: f32) -> Option<f32> {
+    let ([left, right], [band_left, band_right]) = (moved.cuts, moved.band);
+    if origin < left {
+        Some(band_left)
+    } else if origin > right {
+        Some(band_right - 1.0)
+    } else {
+        None
+    }
+}
+
+/// A free readback buffer and the device it was made on.
+struct Spare(ID3D12Resource, usize);
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Spare {}
+
+/// A copy of the cuts into `buffer`, recorded into `list` for the present recorded as `order`.
+pub(crate) struct Readback {
+    buffer: ID3D12Resource,
+    device: usize,
+    list: usize,
+    order: u64,
+    width: u64,
+    band: [f32; 2],
+}
+// SAFETY: D3D12 resources are free-threaded; `device` and `list` are only compared.
+unsafe impl Send for Readback {}
+
+impl Readback {
+    fn take(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, layout: Layout, width: u64) -> Option<Self> {
+        let Layout::CenterHud(band) = layout else {
+            return None;
+        };
+        let on = device.as_raw() as usize;
+        let spare = {
+            let mut spare = lock(&SPARE);
+            spare.iter().position(|s| s.1 == on).map(|at| spare.swap_remove(at).0)
+        };
+        let buffer = match spare {
+            Some(buffer) => buffer,
+            None => {
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 12,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let mut made: Option<ID3D12Resource> = None;
+                // SAFETY: a valid description and out pointer.
+                unsafe {
+                    device
+                        .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
+                        .ok()?;
+                }
+                let buffer = made?;
+                crate::hostmem::committed(crate::hostmem::Pool::HudLayers, &heap, &buffer);
+                buffer
+            }
+        };
+        let order = RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        Some(Self { buffer, device: on, list: list.as_raw() as usize, order, width, band })
+    }
+}
+
+/// The cut readbacks recorded into `list`, to retire once it has run: each publishes its cuts when dropped.
+pub(crate) fn recorded_into(list: &ID3D12GraphicsCommandList) -> Vec<Landed> {
+    let list = list.as_raw() as usize;
+    let mut pending = lock(&PENDING);
+    let (mine, rest) = pending.drain(..).partition(|r| r.list == list);
+    *pending = rest;
+    mine.into_iter().map(|r| Landed(Some(r))).collect()
+}
+
+/// A [`Readback`] whose list was sent: read and published when dropped, its buffer then free again.
+pub(crate) struct Landed(Option<Readback>);
+
+impl Drop for Landed {
+    fn drop(&mut self) {
+        let Some(r) = self.0.take() else { return };
+        let mut data = std::ptr::null_mut();
+        let read = D3D12_RANGE { Begin: 0, End: 12 };
+        let written = D3D12_RANGE::default();
+        // SAFETY: the list that copied into the buffer has run; 12 bytes are mapped and read.
+        let cuts = unsafe {
+            r.buffer.Map(0, Some(&raw const read), Some(&mut data)).ok().map(|()| {
+                let cuts = data.cast::<[u32; 3]>().read_unaligned();
+                r.buffer.Unmap(0, Some(&raw const written));
+                cuts
+            })
+        };
+        if let Some([left, right, _]) = cuts
+            && r.width > 0
+        {
+            let part = |x: u32| (f64::from(x) / r.width as f64) as f32;
+            publish(r.order, Some(Moved { cuts: [part(left), part(right)], band: r.band }));
+        }
+        lock(&SPARE).push(Spare(r.buffer, r.device));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backdrop_reads_the_scene_where_the_split_shows_its_group() {
+        let moved = Moved { cuts: [0.125, 0.875], band: [0.25, 0.75] };
+        assert_eq!(shift(moved, 0.0477), Some(0.25));
+        assert_eq!(shift(moved, 0.93), Some(-0.25));
+        assert_eq!(shift(moved, 0.5), None);
+        assert_eq!(shift(moved, 0.125), None);
+        let kept = Moved { cuts: [0.0, 1.0], band: [0.25, 0.75] };
+        assert_eq!(shift(kept, 0.0477), None);
+        assert_eq!(shift(kept, 0.99), None);
+    }
+
+    #[test]
+    fn an_older_present_does_not_replace_a_newer_ones_cuts() {
+        let latest = std::sync::Mutex::new((0, None));
+        let moved = Moved { cuts: [0.125, 0.875], band: [0.25, 0.75] };
+        publish_into(&latest, 5, Some(moved));
+        publish_into(&latest, 4, None);
+        assert_eq!(lock(&latest).1, Some(moved));
+        publish_into(&latest, 6, None);
+        assert_eq!(lock(&latest).1, None);
+    }
 
     #[test]
     fn centered_hud_preserves_the_pause_maps_full_width_marker_plane() {
