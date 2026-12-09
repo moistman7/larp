@@ -53,6 +53,9 @@ $env:LARP_DISPLAY_MODE = 'borderless'
 $env:LARP_NO_SCREEN_GRADIENT = '0'   # game's own screen gradient FORCED ON: turning it off broke the sky around the sun (larp-dilih #203). Do not set to 1.
 $env:LARP_ANISO_16 = '1'   # 16x anisotropic filtering (larpcity/larp#2910)
 $env:LARP_DEFER_LISTS = 'auto'   # translate on larp's own threads when it's faster (larpcity/larp#3863); '0' = off
+$env:LARP_RT_EXPERIMENTAL = '1'   # ray tracing Q2+ and full-res Q3 (larp-rt-ultra 2.0)
+$env:LARP_RT_SUN_FLOOR = '0'   # keep ray-traced sun shadows at Low when set so: raised to Medium, hair turns see-through against the sun
+$env:LARP_WEATHER_FIX = '1'   # the weather schedule fix (docs/weather.md)
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
 # $env:LARP_MFG_UNLOCKER = '1'
 $env:LARP_HDR = '1'
