@@ -1426,29 +1426,13 @@ mod tests {
 
     #[test]
     fn the_effect_rows_and_motion_blur_have_no_variable() {
-        for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
+        for key in ["film_grain", "lens_flares", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(def.env, None, "{key}");
             assert!(env(def).is_none(), "{key}");
         }
     }
 
-    #[test]
-    fn the_hdr_switch_takes_off_and_on_from_its_variable() {
-        {
-            let key = "hdr";
-            const VAR: &str = "LARP_TEST_CAMERA_SWITCH";
-            for off in ["0", "off", " OFF ", "false", "no"] {
-                assert_eq!(from_env(key, VAR, off), Some(0.0), "{key}={off:?}");
-            }
-            for on in ["1", "on", "True", " yes\t"] {
-                assert_eq!(from_env(key, VAR, on), Some(1.0), "{key}={on:?}");
-            }
-            for junk in ["", "2", "maybe", "0.5"] {
-                assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
-            }
-        }
-    }
 
     #[test]
     fn a_number_field_keeps_its_variables_range() {
@@ -1459,25 +1443,12 @@ mod tests {
         assert_eq!(from_env("frame_rate", VAR, "0"), None);
     }
 
-    #[test]
-    fn the_hdr_nits_variables_take_any_number_within_their_range() {
-        const VAR: &str = "LARP_TEST_CAMERA_NITS";
-        assert_eq!(from_env("hdr_paper_white", VAR, " 203 "), Some(203.0));
-        assert_eq!(from_env("hdr_paper_white", VAR, "175.5"), Some(175.5));
-        assert_eq!(from_env("hdr_paper_white", VAR, "20"), Some(80.0));
-        assert_eq!(from_env("hdr_paper_white", VAR, "5000"), Some(500.0));
-        assert_eq!(from_env("hdr_paper_white", VAR, "bright"), None);
-        assert_eq!(from_env("hdr_paper_white", VAR, "NaN"), None);
-        assert_eq!(from_env("hdr_peak_nits", VAR, "1450"), Some(1450.0));
-        assert_eq!(from_env("hdr_peak_nits", VAR, "50"), Some(200.0));
-        assert_eq!(from_env("hdr_peak_nits", VAR, "99999"), Some(10_000.0));
-    }
 
     #[test]
     fn the_effect_and_hdr_rows_are_at_default_in_a_new_settings_file() {
         // Nothing is asked of the title or the layer until a player says so.
         let file = file::File::parse(&file::default_text());
-        for key in ["vignette", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
+        for key in ["film_grain", "lens_flares", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
             assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);

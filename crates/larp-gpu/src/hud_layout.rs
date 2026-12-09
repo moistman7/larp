@@ -315,7 +315,7 @@ fn viewport_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::{HudState, TRIANGLE_STRIP, letterbox_strip, pillarboxed, presented_state, viewport_rect, virtual_hud_said, virtual_size};
+    use super::{HudState, TRIANGLE_STRIP, letterbox_strip, pillarboxed, presented_state, viewport_rect, virtual_size};
 
     #[test]
     fn only_outputs_wider_than_16_9_pillarbox_the_stage() {
