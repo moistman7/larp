@@ -441,4 +441,27 @@ mod tests {
             viewport_rect((3440, 1440), false, false, 1.0),
         );
     }
+
+    #[test]
+    fn viewport_geometry_covers_portrait_bars_and_changed_output_sizes() {
+        assert_eq!(
+            viewport_rect((1440, 2560), true, true, 1.0),
+            Some((0.0, 0.0, 3840.0, 2160.0)),
+        );
+
+        let (pillarbox_left, _, pillarbox_width, _) =
+            viewport_rect((2560, 1080), true, false, 1.0).unwrap();
+        assert!((pillarbox_left - 480.0).abs() < 0.02);
+        assert!((pillarbox_width - 2880.0).abs() < 0.02);
+        let (letterbox_left, _, letterbox_width, _) =
+            viewport_rect((2560, 1600), true, false, 1.0).unwrap();
+        assert!((letterbox_left + 213.33).abs() < 0.02);
+        assert!((letterbox_width - 4266.67).abs() < 0.02);
+
+        let original = viewport_rect((3440, 1440), true, false, 1.0).unwrap();
+        let resized = viewport_rect((5120, 1440), true, false, 1.0).unwrap();
+        assert_ne!(original, resized);
+        assert!((resized.0 - 960.0).abs() < 0.02);
+        assert!((resized.2 - 1920.0).abs() < 0.02);
+    }
 }
