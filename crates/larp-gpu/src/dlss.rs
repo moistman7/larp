@@ -1161,16 +1161,41 @@ struct Feature {
 
 /// Only the dispatch following a successful evaluation can reproject from
 /// this feature's history. The title's motion vectors span one frame.
+///
+/// Nor can one that follows its last evaluation by more than
+/// [`HISTORY_KEPT`]: frames the title does not upscale (a pause, a loading
+/// screen) do not advance its dispatch count, so the first dispatch after
+/// them follows the last one before them by number, and DLSS would build on
+/// a picture from before the break unless the title asked for a reset
+/// itself (after larp-winner 1.5.0's `history_is_old`).
 #[derive(Default)]
 struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
+    /// When the last successful evaluation was recorded.
+    last_good: Mutex<Option<std::time::Instant>>,
 }
+
+/// How long without an evaluation makes a feature's history too old to build
+/// on: longer than any hitch in play, shorter than a pause or a loading screen.
+const HISTORY_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl History {
     /// Called under the NGX lock, together with the evaluation.
     fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+        self.needs_reset_at(dispatch, title_reset, std::time::Instant::now())
+    }
+
+    fn needs_reset_at(&self, dispatch: u64, title_reset: bool, now: std::time::Instant) -> bool {
+        let last = *self.last_good.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = last.is_some_and(|at| now.saturating_duration_since(at) > HISTORY_KEPT);
+        if stale && !title_reset && self.next_dispatch.load(Relaxed) == dispatch {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 3 {
+                tracing::info!(dispatch, "DLSS: history restarted after a break of more than a second (said 3 times at most)");
+            }
+        }
+        title_reset || stale || self.next_dispatch.load(Relaxed) != dispatch
     }
 
     /// Whether the feature has a history that `dispatch` does not follow:
@@ -1181,7 +1206,12 @@ impl History {
     }
 
     fn evaluated(&self, dispatch: u64, result: u32) {
+        self.evaluated_at(dispatch, result, std::time::Instant::now());
+    }
+
+    fn evaluated_at(&self, dispatch: u64, result: u32, now: std::time::Instant) {
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+        *self.last_good.lock().unwrap_or_else(|e| e.into_inner()) = succeeded(result).then_some(now);
     }
 }
 
@@ -1978,7 +2008,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{HISTORY_KEPT, History, parse_negate_jitter, parse_preset};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -2023,6 +2053,26 @@ mod tests {
         history.evaluated(4, NGX_SUCCESS);
         assert!(!history.needs_reset(5, false));
         assert!(History::default().needs_reset(5, false));
+    }
+
+    #[test]
+    fn history_is_kept_through_a_hitch_and_reset_after_a_break() {
+        use std::time::Duration;
+        let start = std::time::Instant::now();
+        let history = History::default();
+        history.evaluated_at(1, NGX_SUCCESS, start);
+        // A hitch, and exactly the kept time, still build on the history.
+        assert!(!history.needs_reset_at(2, false, start + Duration::from_millis(520)));
+        assert!(!history.needs_reset_at(2, false, start + HISTORY_KEPT));
+        // A pause or loading screen with no dispatch in between does not.
+        let after = start + HISTORY_KEPT + Duration::from_millis(1);
+        assert!(history.needs_reset_at(2, false, after));
+        history.evaluated_at(2, NGX_SUCCESS, after);
+        assert!(!history.needs_reset_at(3, false, after + Duration::from_millis(7)));
+        // A failed evaluation leaves no time to measure from (it resets anyway).
+        history.evaluated_at(3, NGX_FAIL, after);
+        assert!(history.needs_reset_at(4, false, after));
+        assert!(*history.last_good.lock().unwrap() == None);
     }
 
     #[test]
