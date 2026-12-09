@@ -7988,8 +7988,9 @@ fn fit_dialog_content(
     [x, y]: [f32; 2],
     top: f32,
 ) -> Option<D3D12_VIEWPORT> {
-    // The backplate and right-aligned controls already use the full viewport.
-    if !(-1.0..=-0.3).contains(&x) || !(-1.0..=top).contains(&y) {
+    // Text batches start in the left half (the furthest measured piece at +0.08); the backplate and the
+    // right-aligned controls (from +0.9) already use the full viewport.
+    if !(-1.0..0.5).contains(&x) || !(-1.0..=top).contains(&y) {
         return None;
     }
     Some(D3D12_VIEWPORT {
@@ -8078,6 +8079,10 @@ mod wide_ui_tests {
                 (text.TopLeftX, text.Width, text.Height),
                 (0.0, 3840.0, 2160.0)
             );
+            // A shop dialog's body batch that starts mid-line (its glyphs are batched by font page).
+            let mid_line = fit_dialog_content(viewport, [-0.1379, -0.8171], top).unwrap();
+            assert_eq!((mid_line.TopLeftX, mid_line.Width), (0.0, 3840.0));
+            assert!(fit_dialog_content(viewport, [0.8987, -0.9208], top).is_none());
             assert!(fit_dialog_content(viewport, [0.9551576, -0.9207352], top).is_none());
             assert!(fit_dialog_content(viewport, [-0.9195309, 0.914294], top).is_none());
         }
