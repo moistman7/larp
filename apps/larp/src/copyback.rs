@@ -16,8 +16,8 @@
 //! - `tex_water_uav_target_create_cpu_view_q`: a water set A or B target's
 //!   CPU pointer;
 //! - `tex_water_targets_a_clear_cpu_q`: set A's ten targets zeroed through
-//!   their pointers; replaced by nothing, a buffer is zeros until its first
-//!   copy;
+//!   their pointers, which here reach only readback buffers (with
+//!   `LARP_WATER_CLEAR`, on by default, the card's textures zeroed instead);
 //! - `tex_water_query_item_create`: a water query item, whose target has
 //!   its buffer from its making (the step below reads it two calls after
 //!   the first dispatch into it);
@@ -253,6 +253,14 @@ extern "system" fn target_create(object: u64, format: u64, width: u64, height: u
     let object = object as usize;
     // SAFETY: the title's object and its texture, as the title reads them.
     unsafe {
+        if water_clear() {
+            let made = get::<usize>(object);
+            let texture = if made != 0 { get::<usize>(made + 8) } else { 0 };
+            let resource = if texture != 0 { get::<usize>(texture + 0x20) } else { 0 };
+            if resource != 0 {
+                MADE_TARGETS.lock().unwrap_or_else(|e| e.into_inner()).push(resource);
+            }
+        }
         if get::<u64>(object + 0x10) != 0 {
             return 0;
         }
@@ -265,11 +273,48 @@ extern "system" fn target_create(object: u64, format: u64, width: u64, height: u
     0
 }
 
-/// In place of `tex_water_targets_a_clear_cpu_q()` 0x145EBEA10: nothing.
-/// The title zeroes set A's ten targets through their CPU pointers once,
-/// when it has made them; those pointers are readback buffers, zeros
-/// until their first copy. Its one caller tail-jumps to it.
+/// Set A's target count, which `tex_water_targets_a_clear_cpu_q` zeroes.
+const SET_A_TARGETS: usize = 10;
+
+/// The resource objects of the water targets made ([`target_create`]) since
+/// set A was last cleared, oldest first; filled only with [`water_clear`].
+static MADE_TARGETS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// `LARP_WATER_CLEAR` (on by default since 1.2.4, `0` turns it off): set A
+/// is zeroed on the card ([`targets_a_clear`]). DelusionFix v1.6.0 (by
+/// DelusionalWizard, the clear by larp-dan; GPL-3.0), on by default there.
+/// Porch A/B (PERF-WC-*): picture clean, speed unchanged (35.4 against 34.6
+/// fps over three and four runs).
+fn water_clear() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_WATER_CLEAR").is_none_or(|v| v != "0"))
+}
+
+/// In place of `tex_water_targets_a_clear_cpu_q()` 0x145EBEA10. The title
+/// zeroes set A's ten targets (the shallow-water simulation around the
+/// player) through their CPU pointers once, when it has made them; on the
+/// console that zeroes the textures the card simulates in. Here those
+/// pointers are readback buffers, zeros until their first copy, so nothing
+/// reaches the card: its textures keep whatever their memory held (a
+/// placed texture shares a heap other textures used) and the simulation
+/// starts from that. With [`water_clear`] the card's textures are zeroed
+/// instead (`larp_hle::texevents::zeroed`): the last ten targets made, as
+/// its one caller, `tex_water_targets_a_create_q`, tail-jumps to it once
+/// they are. Off: nothing, as before.
 extern "system" fn targets_a_clear() -> u64 {
+    let made = std::mem::take(&mut *MADE_TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+    if !water_clear() {
+        return 0;
+    }
+    let set_a = &made[made.len().saturating_sub(SET_A_TARGETS)..];
+    let mut bytes = 0u64;
+    for &resource in set_a {
+        match larp_hle::texevents::zeroed(resource) {
+            Ok(n) => bytes += n,
+            Err(why) => tracing::warn!(resource, why, "copies back: a water set A target not zeroed"),
+        }
+    }
+    tracing::info!(targets = set_a.len(), made = made.len(), bytes, "copies back: water set A zeroed on the card (LARP_WATER_CLEAR)");
     0
 }
 
