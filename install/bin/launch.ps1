@@ -50,7 +50,7 @@ $env:LARP_TRAINER = '1'
 $env:LARP_DISPLAY_MODE = 'borderless'
 # No vignette in any of the game's 12 final picture passes (F10 Vignette sets the main one live).
 # $env:LARP_NO_VIGNETTE = '1'   # off: the F10 Vignette slider now covers all 12 picture passes and the exposure grid; set this to force it off whatever the slider says
-$env:LARP_NO_SCREEN_GRADIENT = '1'   # no dark top/bottom screen edges (set to 0 for the game's own)
+$env:LARP_NO_SCREEN_GRADIENT = '0'   # game's own screen gradient FORCED ON: turning it off broke the sky around the sun (larp-dilih #203). Do not set to 1.
 $env:LARP_ANISO_16 = '1'   # 16x anisotropic filtering (larpcity/larp#2910)
 $env:LARP_DEFER_LISTS = 'auto'   # translate on larp's own threads when it's faster (larpcity/larp#3863); '0' = off
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
