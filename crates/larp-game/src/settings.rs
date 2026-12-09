@@ -39,6 +39,9 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// The filter that sharpens DLSS's picture (`larp_gpu::sharpen`): 0
+    /// RCAS, 1 CAS, 2 NVIDIA Image Scaling.
+    Sharpener,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// Local change: the game's vignette at a part of its own strength
@@ -89,6 +92,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::Sharpener => Some("rcas"),
             Target::Exposure => Some("0.0 EV"),
             Target::Vignette => Some("100% (the game's own)"),
             Target::HudPlacement => Some("centered"),
@@ -116,6 +120,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Sharpener
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -442,7 +447,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+        about: "Sharpening of the upscaled picture: FSR's own under FSR, the DLSS sharpener's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -459,6 +464,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "upscaler_sharpener",
+        page: Page::Picture,
+        label: "DLSS sharpener",
+        about: "The filter that sharpens DLSS's picture, at the upscaler sharpening's strength: AMD RCAS (bounded so it cannot ring, eased on lone-pixel noise), AMD CAS (3x3, contrast-adaptive) or NVIDIA Image Scaling. RCAS and CAS keep linear HDR highlights from halos and spikes. Switches live.",
+        target: Target::Sharpener,
+        choices: &[c("rcas", 0.0), c("cas", 1.0), c("nis", 2.0)],
+        when: When::Now,
+        env: Some("LARP_SHARPENER"),
     },
     Setting {
         key: "hud_placement",
