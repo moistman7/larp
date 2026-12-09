@@ -43,6 +43,110 @@ pub(crate) use menu::{SWALLOW_MAX, Swallow};
 /// layer's, for one of the layer's options).
 type Pick = Option<usize>;
 
+/// The title's ray-tracing options: made at the start ([`Opt::when`]).
+const RT_KEYS: &[&str] = &[
+    "bvh_quality",
+    "rt_directional_shadows",
+    "rt_local_shadows",
+    "rt_lod_light_shadows",
+    "rt_dynamic_shadows",
+    "global_illumination_quality",
+    "reflection_quality",
+    "mirror_quality",
+];
+
+/// `LARP_RT_LIVE=1`: ray tracing's options change in play, as before (by default they wait for the
+/// next start).
+fn rt_live() -> bool {
+    static LIVE_RT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LIVE_RT.get_or_init(|| std::env::var("LARP_RT_LIVE").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
+}
+
+/// `rt_local_shadows` as the title's first apply left it, plus one (`0`: not applied yet). The
+/// title makes the shadows' pool once, at boot: one slot when they start off, 33 when on. Turned
+/// on later in the run, its job reads past that one slot and the process dies (sov87's
+/// larp-rt-ultra guide), so a change from 0 waits for the next start.
+static RT_LOCAL_BOOT: AtomicU32 = AtomicU32::new(0);
+
+/// `rt_local_shadows` started off in this run: turning it on waits for the next start.
+fn rt_local_booted_off() -> bool {
+    RT_LOCAL_BOOT.load(Ordering::Relaxed) == 1
+}
+
+/// A switch read once: on unless its variable is `0` (`default_on`), or on only when it is `1`.
+fn switch(name: &str, default_on: bool) -> bool {
+    std::env::var(name).map_or(default_on, |v| if default_on { v.trim() != "0" } else { v.trim() == "1" })
+}
+
+/// What `key` is written as: `written` (ours, or `None` to leave the title's), held to the
+/// ray-tracing guards of larp frontier RC8 (after larp-dilih and sov87's larp-rt-ultra 2.0).
+/// `title` is the title's own value: what it held at its first apply for the options held at
+/// retail. The guards:
+/// - ray-traced sun shadows run at Medium at least: their Low gives blocky tiles
+///   (`LARP_RT_SUN_FLOOR=0` allows it);
+/// - global illumination Ultra (3) runs as High unless experimental ray tracing has full-res Q3
+///   ready ([`crate::rtultra::q3_ready`]): the raw tier has NaN reflection constants, a double
+///   free at reset and 64-lane shaders on 32-lane cards (`LARP_RT_GI_ULTRA=1` lets it run);
+/// - ray-traced local shadows no higher than the title's own: above it local lights cast square
+///   blocks and stripes at night (`LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1` lets it run);
+/// - trees and their imposters no higher than the title's own: above it trees disappear
+///   (`LARP_TREES_ABOVE_RETAIL=1` lets it run).
+fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
+    static SUN_FLOOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static GI_ULTRA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LOCAL_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static TREES_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sun_floor = *SUN_FLOOR.get_or_init(|| switch("LARP_RT_SUN_FLOOR", true));
+    let gi_ultra = *GI_ULTRA.get_or_init(|| switch("LARP_RT_GI_ULTRA", false));
+    let local_free = *LOCAL_FREE.get_or_init(|| switch("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL", false));
+    let trees_free = *TREES_FREE.get_or_init(|| switch("LARP_TREES_ABOVE_RETAIL", false));
+    floor_with(key, written, title, sun_floor, gi_ultra || crate::rtultra::q3_ready(), local_free, trees_free)
+}
+
+fn floor_with(
+    key: &str,
+    written: Option<f64>,
+    title: Option<f64>,
+    sun_floor: bool,
+    gi_ultra: bool,
+    local_free: bool,
+    trees_free: bool,
+) -> Option<f64> {
+    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
+    if sun_floor && key == "rt_directional_shadows" && written.or(title).is_some_and(|v| v < RT_SUN_SHADOWS_MIN) {
+        return Some(RT_SUN_SHADOWS_MIN);
+    }
+    if !gi_ultra && key == "global_illumination_quality" && written.or(title).is_some_and(|v| v >= 3.0) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!(
+                "settings       global illumination Ultra runs as High{} (the raw Ultra tier is broken under the layer; LARP_RT_GI_ULTRA=1 lets it run)",
+                if crate::rtultra::experimental() { " (experimental ray tracing: full-res Q3's places did not check)" } else { "" }
+            );
+        });
+        return Some(2.0);
+    }
+    if ((!local_free && key == "rt_local_shadows") || (!trees_free && matches!(key, "tree_quality" | "imposter_quality")))
+        && let (Some(w), Some(t)) = (written, title)
+        && w > t
+    {
+        static LOCAL_SAID: std::sync::Once = std::sync::Once::new();
+        static TREES_SAID: std::sync::Once = std::sync::Once::new();
+        if key == "rt_local_shadows" {
+            LOCAL_SAID.call_once(|| println!("settings       rt_local_shadows held at the title's own ({t}): above it local lights cast blocky tiles (LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1 lets it run)"));
+        } else {
+            TREES_SAID.call_once(|| println!("settings       {key} held at the title's own ({t}): above it trees disappear (LARP_TREES_ABOVE_RETAIL=1 lets it run)"));
+        }
+        return Some(t);
+    }
+    written
+}
+
+/// Options [`floor`] holds at the title's own value from its first apply.
+fn held_at_retail(key: &str) -> bool {
+    matches!(key, "tree_quality" | "imposter_quality" | "rt_local_shadows")
+}
+
 struct Opt {
     def: &'static Setting,
     /// The file's value.
@@ -74,6 +178,15 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
+        if self.def.key == "rt_local_shadows" && rt_local_booted_off() {
+            return When::Start("started off: their pool is made once, at boot");
+        }
+        // Ray tracing's shaders, structures and pools are made at the start: a change in play left
+        // textures and shadows wrong (larp frontier RC8), so these wait for a restart.
+        // `LARP_RT_LIVE=1`: as before, at once.
+        if RT_KEYS.contains(&self.def.key) && !rt_live() {
+            return When::Start("ray tracing's shaders and pools are made at the start");
+        }
         match self.def.when {
             _ if self.def.target == Target::HudScale
                 && larp_gpu::hud_layout::active_virtual_size().is_some() =>
@@ -1114,7 +1227,14 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        // The title's own value: what it held at its first apply (later blocks hold ours).
+        let retail = o.title.unwrap_or(was);
+        if first && o.def.key == "rt_local_shadows" {
+            let boot = floor(o.def.key, o.written(), Some(was)).unwrap_or(was);
+            RT_LOCAL_BOOT.store(if boot <= 0.0 { 1 } else { 2 }, Ordering::Relaxed);
+        }
+        let title_for = if held_at_retail(o.def.key) { retail } else { was };
+        match floor(o.def.key, o.written(), Some(title_for)) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1187,6 +1307,7 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
+    crate::rtultra::frame();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1222,8 +1343,12 @@ pub unsafe fn asking(manager: usize) {
         };
         o.running = pick;
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = floor(o.def.key, pick.map(|i| o.def.choices[i].value), o.title).or(o.title)
         {
+            if o.def.key == "rt_local_shadows" && v > 0.0 && rt_local_booted_off() {
+                println!("settings       rt_local_shadows: on at the next start (it started off; its pool is made once, at boot)");
+                continue;
+            }
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
@@ -1284,6 +1409,28 @@ mod tests {
         Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
         parse, put, state,
     };
+
+    #[test]
+    fn ray_tracing_guards_hold_the_broken_tiers() {
+        let f = |key, w, t| super::floor_with(key, w, t, true, false, false, false);
+        // Sun shadows: Low raised to Medium, whether ours or the title's.
+        assert_eq!(f("rt_directional_shadows", Some(0.0), Some(2.0)), Some(1.0));
+        assert_eq!(f("rt_directional_shadows", None, Some(0.0)), Some(1.0));
+        assert_eq!(f("rt_directional_shadows", Some(3.0), Some(2.0)), Some(3.0));
+        // Global illumination Ultra runs as High unless full-res Q3 is ready.
+        assert_eq!(f("global_illumination_quality", Some(3.0), Some(2.0)), Some(2.0));
+        assert_eq!(f("global_illumination_quality", None, Some(3.0)), Some(2.0));
+        assert_eq!(super::floor_with("global_illumination_quality", Some(3.0), Some(2.0), true, true, false, false), Some(3.0));
+        // Local shadows and trees no higher than the title's own; lower is kept, none is none.
+        assert_eq!(f("rt_local_shadows", Some(3.0), Some(1.0)), Some(1.0));
+        assert_eq!(f("rt_local_shadows", Some(0.0), Some(1.0)), Some(0.0));
+        assert_eq!(f("tree_quality", Some(3.0), Some(2.0)), Some(2.0));
+        assert_eq!(f("tree_quality", None, Some(2.0)), None);
+        assert_eq!(super::floor_with("rt_local_shadows", Some(3.0), Some(1.0), true, false, true, false), Some(3.0));
+        // Every other option untouched.
+        assert_eq!(f("reflection_quality", Some(3.0), Some(1.0)), Some(3.0));
+        assert_eq!(f("reflection_quality", None, Some(1.0)), None);
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {

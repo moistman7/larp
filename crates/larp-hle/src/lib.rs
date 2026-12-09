@@ -37,6 +37,7 @@ pub mod modules;
 pub mod inputnames;
 mod registry;
 pub mod rainrange;
+pub mod rtultra;
 pub mod runtime;
 pub mod mapmouse;
 pub mod ultrawide;

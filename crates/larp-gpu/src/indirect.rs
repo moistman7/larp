@@ -505,17 +505,25 @@ pub(crate) enum Bound {
 /// [`PART`] groups in x at a render size the layer gives.
 /// By hash, in order.
 const OVER: &[&str] = &[
+    "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning (full-res Q3 reflections) (larp-rt-ultra 2.0)
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
+    "63381c3250b287fa", // SpatialFilter_Std (4x larger at full-res Q3) (larp-rt-ultra 2.0)
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar (full-res Q3) (larp-rt-ultra 2.0)
+    "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR (full-res Q3) (larp-rt-ultra 2.0)
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
+    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha (full-res Q3) (larp-rt-ultra 2.0)
+    "dd411d22d78b3625", // CS_GenerateRayBins (full-res Q3) (larp-rt-ultra 2.0)
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar (8 px probes) (larp-rt-ultra 2.0)
+    "ff6fdf23ce0b9048", // SpatialFilter (4x larger at full-res Q3) (larp-rt-ultra 2.0)
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -547,7 +555,6 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("5d31643ffcd84085", Bound::Writer), // Gather_Classified_27
     ("5d6ccbb896943e8f", Bound::Screen), // NearPlaneTileClassificationSingleRender
     ("5e197ce95da2d6ad", Bound::Writer), // GatherRaymarchedLocalLightsClassified22
-    ("63381c3250b287fa", Bound::Screen), // SpatialFilter_Std
     ("6697dff15287e544", Bound::Writer), // GatherRaymarchedLocalLightsClassified16
     ("6f47c21364591991", Bound::Screen), // NearPlaneTileClassificationSingleRender_BoundsCheck
     ("7398df71d31fc190", Bound::Writer), // GatherRaymarchedLocalLightsClassified4
@@ -603,7 +610,6 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ede59e0c382bd4d9", Bound::Writer), // Gather_Classified_30
     ("fb251bdc3c450bd3", Bound::Writer), // GatherRaymarchedLocalLightsClassified25
     ("fc5e66f8f873d3bb", Bound::Cpu), // BatchCullMeshlets_Prev
-    ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title

@@ -217,6 +217,12 @@ pub fn not_used(why: &str) {
     let _ = NOT_USED.set(why.to_owned());
 }
 
+/// DLSS Ray Reconstruction denoises this run's picture (its context watches the G-buffer and has
+/// not given up): for `larp_hle::rtultra`'s `auto`.
+pub fn rr_active() -> bool {
+    crate::gbuffer::watching() && !RR_BROKEN.load(Relaxed)
+}
+
 /// What is asked for is taken while the title runs.
 pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
