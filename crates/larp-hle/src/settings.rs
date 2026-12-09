@@ -22,6 +22,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+pub mod recommend;
 mod share;
 
 use std::path::{Path, PathBuf};
@@ -175,6 +176,9 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// [`load`] found no settings file and wrote one: the first start of a new
+/// install ([`recommend::offer`] asks then).
+static FRESH: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
@@ -324,6 +328,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        Target::FilmGrain | Target::LensFlares => switch_value(&text),
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -342,6 +347,23 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             None
         }
     }
+}
+
+/// A switch's value as a variable gives it: `0`, `off`, `false`, `no` or
+/// `1`, `on`, `true`, `yes`, any case, the spaces around it left out.
+fn switch_value(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0.0),
+        "1" | "on" | "true" | "yes" => Some(1.0),
+        _ => None,
+    }
+}
+
+/// A variable's number of nits, brought within `least` to `most` (as
+/// `larp_gpu::hdr` always took these variables); none if it is no number.
+#[allow(dead_code)] // local change: upstream's HDR rows are not in this build
+fn nits_value(text: &str, least: f64, most: f64) -> Option<f64> {
+    text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(least, most))
 }
 
 /// Gives the layer the value of one of its own options that takes effect
@@ -372,6 +394,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrUi => larp_gpu::planes::ask_ui_brightness(value),
         Target::HdrPeak => larp_gpu::planes::ask_peak(value),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
+        Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
@@ -428,7 +452,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::HdrGame | Target::HdrUi | Target::HdrPeak => larp_gpu::planes::hdr_status(),
-        Target::Language | Target::FirstPerson | Target::Fov(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language | Target::FirstPerson | Target::FilmGrain | Target::LensFlares | Target::Fov(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -621,6 +645,7 @@ pub fn load(path: PathBuf) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
+            FRESH.store(true, Ordering::Relaxed);
             match save(&path, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",
@@ -1006,6 +1031,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrPeak
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FilmGrain
+            | Target::LensFlares
             | Target::Fov(_)
             | Target::Language => None,
         }
@@ -1058,6 +1085,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrPeak
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FilmGrain
+            | Target::LensFlares
             | Target::Fov(_)
             | Target::Language => {}
         }
@@ -1380,6 +1409,79 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(VAR) };
         got
+    }
+
+    /// The option `key` read from a variable of this test's own.
+    fn from_env(key: &str, var: &'static str, value: &str) -> Option<f64> {
+        let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+        assert!(def.env.is_some(), "{key} has no variable");
+        let s = Setting { env: Some(var), ..*def };
+        // SAFETY: only the one test that names this variable reads or writes it.
+        unsafe { std::env::set_var(var, value) };
+        let got = env(&s).map(|(_, v)| v);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(var) };
+        got
+    }
+
+    #[test]
+    fn the_effect_rows_and_motion_blur_have_no_variable() {
+        for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.env, None, "{key}");
+            assert!(env(def).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_hdr_switch_takes_off_and_on_from_its_variable() {
+        {
+            let key = "hdr";
+            const VAR: &str = "LARP_TEST_CAMERA_SWITCH";
+            for off in ["0", "off", " OFF ", "false", "no"] {
+                assert_eq!(from_env(key, VAR, off), Some(0.0), "{key}={off:?}");
+            }
+            for on in ["1", "on", "True", " yes\t"] {
+                assert_eq!(from_env(key, VAR, on), Some(1.0), "{key}={on:?}");
+            }
+            for junk in ["", "2", "maybe", "0.5"] {
+                assert_eq!(from_env(key, VAR, junk), None, "{key}={junk:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_field_keeps_its_variables_range() {
+        // `LARP_FRAME_RATE` is a field too, and no switch.
+        const VAR: &str = "LARP_TEST_CAMERA_FRAME_RATE";
+        assert_eq!(from_env("frame_rate", VAR, "144"), Some(144.0));
+        assert_eq!(from_env("frame_rate", VAR, "off"), None);
+        assert_eq!(from_env("frame_rate", VAR, "0"), None);
+    }
+
+    #[test]
+    fn the_hdr_nits_variables_take_any_number_within_their_range() {
+        const VAR: &str = "LARP_TEST_CAMERA_NITS";
+        assert_eq!(from_env("hdr_paper_white", VAR, " 203 "), Some(203.0));
+        assert_eq!(from_env("hdr_paper_white", VAR, "175.5"), Some(175.5));
+        assert_eq!(from_env("hdr_paper_white", VAR, "20"), Some(80.0));
+        assert_eq!(from_env("hdr_paper_white", VAR, "5000"), Some(500.0));
+        assert_eq!(from_env("hdr_paper_white", VAR, "bright"), None);
+        assert_eq!(from_env("hdr_paper_white", VAR, "NaN"), None);
+        assert_eq!(from_env("hdr_peak_nits", VAR, "1450"), Some(1450.0));
+        assert_eq!(from_env("hdr_peak_nits", VAR, "50"), Some(200.0));
+        assert_eq!(from_env("hdr_peak_nits", VAR, "99999"), Some(10_000.0));
+    }
+
+    #[test]
+    fn the_effect_and_hdr_rows_are_at_default_in_a_new_settings_file() {
+        // Nothing is asked of the title or the layer until a player says so.
+        let file = file::File::parse(&file::default_text());
+        for key in ["vignette", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
+            assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);
+        }
     }
 
     #[test]
