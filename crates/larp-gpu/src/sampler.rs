@@ -319,7 +319,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod level_bias_tests {
     use super::{console, level_bias};
 
     /// A console description with these two bias words and nothing else.
