@@ -2051,6 +2051,7 @@ fn workers() -> bool {
             }
             let spawned = builder.spawn(move || {
                     register_worker(i);
+                    keep_speed_in_background();
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
@@ -2079,7 +2080,9 @@ fn workers() -> bool {
                         // but not while it is held at its menu, where it has
                         // little to do ([`raise_in_hold`]); not over a raise
                         // a waiter made meanwhile ([`set_own_priority`]).
-                        let want = raised_now(holding_input(), raise_in_hold());
+                        // Also while the title waits for all its pipelines at
+                        // a phase (VODKA 0.4.2).
+                        let want = raised_now(holding_input() || AT_PHASES.load(Ordering::Relaxed), raise_in_hold());
                         raised = set_own_priority(lock, mark, raised, want, |normal| {
                             set_own_thread_priority(normal);
                         });
@@ -2131,6 +2134,30 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
 const RAISE_IN_HOLD_DEFAULT: bool = false;
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
+/// Opts the calling pipeline worker out of Windows 11's EcoQoS throttling,
+/// so it keeps full speed while the window is unfocused or hidden
+/// (Alt-Tabbed away during the bulk builds; VODKA 0.4.2).
+fn keep_speed_in_background() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: a plain call on our own thread; `state` outlives it.
+    unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        );
+    }
+}
+
 fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
     holding && raise_in_hold
 }
