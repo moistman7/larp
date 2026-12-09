@@ -7044,15 +7044,15 @@ impl State {
     }
 
     /// Local change (HDR): after a draw of the title's final picture pass
-    /// (`crate::planes::FINAL_PICTURE`), its target copied for the HDR gain
-    /// its low bits hold, before later passes write it
-    /// (`crate::planes::keep_gain`).
+    /// (`crate::planes::FINAL_PICTURE`, `HostPipeline::final_picture`), its
+    /// target copied for the HDR gain its low bits hold, before later passes
+    /// write it (`crate::planes::keep_gain`).
     fn keep_hdr_gain(&self, list: &HostList) {
-        if !crate::planes::gain_wanted() {
+        if !crate::planes::hdr() {
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
-        if !p.stages.iter().any(|s| s.shader.hash.as_str() == crate::planes::FINAL_PICTURE) {
+        if !p.final_picture {
             return;
         }
         let Some(record) = self.target_views.first().copied() else { return };

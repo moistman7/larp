@@ -896,11 +896,12 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether a gain copy is wanted: HDR asked for (the swap chain is made
-/// later than the title's first frames, so not [`hdr`]).
-pub(crate) fn gain_wanted() -> bool {
-    static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(hdr_wanted)
+/// Whether `stages` are those of the title's final picture pass
+/// ([`FINAL_PICTURE`]): `HostPipeline::final_picture`, worked out once when the
+/// pipeline is made, not per draw (from #3371). Its gain is copied only while
+/// the window is HDR10 of ours ([`hdr`]).
+pub(crate) fn is_final_picture(stages: &[crate::pipeline::host::Stage]) -> bool {
+    stages.iter().any(|s| s.shader.hash.as_str() == FINAL_PICTURE)
 }
 
 /// Records on `list`, right after the final picture pass drew into

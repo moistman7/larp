@@ -585,6 +585,10 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// HDR: it draws the title's final picture pass
+    /// (`crate::planes::FINAL_PICTURE`), whose target's low bits hold the HDR
+    /// gain under `LARP_HDR=sdr` (`crate::draw` keeps a copy after it).
+    pub(crate) final_picture: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -902,6 +906,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                final_picture: false,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -963,6 +968,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                final_picture: crate::planes::is_final_picture(&bound),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1094,6 +1100,7 @@ impl HostPipeline {
             root,
             pso_unk,
             root_unk,
+            final_picture: crate::planes::is_final_picture(&bound),
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
