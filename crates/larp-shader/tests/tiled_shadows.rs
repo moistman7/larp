@@ -51,3 +51,20 @@ fn tiled_shadows_without_cross_lane_code_are_lane_pairs() {
         );
     }
 }
+
+/// `shadowmask:CS_RTConstantCostShadowsTileClassificationNormalCones` (`0x2620_6188_6907_2a85`)
+/// classifies the 120 x 68 grid of 16 x 16-pixel local-shadow tiles in 64-lane console waves
+/// (one 8 x 8 tile block per wave, 0 LDS, 0 barriers). After #432 landed, leaving it unlisted
+/// causes 32-lane hosts to fall through to approximate local waves, producing 16 x 16-pixel
+/// dark tiles; `Rule::LanePairs` keeps the wave exact in a single host wave without the 108
+/// in-loop exchange barriers of `Rule::WaveWide`.
+#[test]
+fn local_shadow_tile_classifier_uses_lane_pairs() {
+    const CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
+    let matches: Vec<Rule> = WHOLE.iter().filter(|e| e.0 == CLASSIFIER).map(|e| e.1).collect();
+    assert_eq!(
+        matches,
+        vec![Rule::LanePairs],
+        "CS_RTConstantCostShadowsTileClassificationNormalCones ({CLASSIFIER:016x}) must have a single Rule::LanePairs entry"
+    );
+}

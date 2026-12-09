@@ -506,6 +506,10 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
     /// [`LAYER_SCALED`]: set by the caller from the program's code (local change).
     pub layer_scaled: &'static [(usize, u8)],
+    /// Table view of a constant-cost local shadow final atlas (Atlas B) whose
+    /// console 6+2 `sqrt(v)` byte stores are repacked to linear visibility
+    /// (`(round(63 * v) << 2) | class`): user-data index and table dword.
+    pub linear_shadow_atlas_b: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -545,6 +549,13 @@ fn lowering_of(h: u64) -> Lowering {
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
         layer_scaled: &[],
+        // CS_TraceShadowRays_ScreenSpaceOnly{FullRes,Checkerboard} write Atlas A
+        // (+0x140, dword 80) and final Atlas B (+0x160, dword 88) directly while
+        // bypassing the PoissonDisc denoisers. Repack Atlas B to linear visibility
+        // so TL_PS_* (which reads byte / 255) and next-frame history reads match
+        // the 7 HLSL replacements (#2806, #3096).
+        linear_shadow_atlas_b: matches!(h, 0xeb9a_057a_81d1_8c42 | 0xe6ac_855a_4cdd_b16d)
+            .then_some((5, 88)),
     }
 }
 
@@ -563,6 +574,7 @@ thread_local! {
             rounded_points: false,
             uint_buffer: None,
             layer_scaled: &[],
+            linear_shadow_atlas_b: None,
         }) };
 }
 
@@ -808,31 +820,8 @@ fn rules_digest_with_scoped(
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, rounded_points, uint_buffer, layer_scaled: _,
-        } = l;
         push_tag!(4);
-        for on in [alike, halves, batch, counted, chosen_samplers] {
-            f.bool(on);
-        }
-        match own_barriers {
-            None => f.u64(0),
-            Some(dwords) => {
-                f.u64(1);
-                f.u32(dwords);
-            }
-        }
-        f.bool(ordered_views);
-        f.bool(exchanged_adds);
-        if let Some((user_data, dword)) = uint_buffer {
-            f.u64(8);
-            f.u64(u64::from(user_data));
-            f.u32(dword);
-        }
-        // (fed only when on, so the keys of the programs listed before it stay as they were)
-        if rounded_points {
-            f.u64(9);
-        }
+        feed_lowering_fields(l, &mut f);
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -897,6 +886,50 @@ fn rules_digest_with_scoped(
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
 /// length first, a choice by a number of its own.
 pub(super) struct Feed(blake3::Hasher);
+
+fn feed_lowering_fields(l: Lowering, f: &mut Feed) {
+    let Lowering {
+        alike,
+        halves,
+        batch,
+        counted,
+        chosen_samplers,
+        own_barriers,
+        ordered_views,
+        exchanged_adds,
+        rounded_points,
+        uint_buffer,
+        layer_scaled: _,
+        linear_shadow_atlas_b,
+    } = l;
+    for on in [alike, halves, batch, counted, chosen_samplers] {
+        f.bool(on);
+    }
+    match own_barriers {
+        None => f.u64(0),
+        Some(dwords) => {
+            f.u64(1);
+            f.u32(dwords);
+        }
+    }
+    f.bool(ordered_views);
+    f.bool(exchanged_adds);
+    if let Some((user_data, dword)) = uint_buffer {
+        f.u64(8);
+        f.u64(u64::from(user_data));
+        f.u32(dword);
+    }
+    // (fed only when on, so the keys of the programs listed before it stay as they were)
+    if rounded_points {
+        f.u64(9);
+    }
+    // Local change: tag 10 here, as 9 is `rounded_points`' in this build (#3854 uses 9 upstream).
+    if let Some((user_data, dword)) = linear_shadow_atlas_b {
+        f.u64(10);
+        f.u64(u64::from(user_data));
+        f.u32(dword);
+    }
+}
 
 impl Feed {
     pub(super) fn u64(&mut self, v: u64) {
@@ -1306,6 +1339,7 @@ mod tests {
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
+            .chain([0xeb9a_057a_81d1_8c42, 0xe6ac_855a_4cdd_b16d])
             .chain(super::super::sites::table_hashes())
             .collect();
         all_hashes.sort_unstable();
@@ -1332,6 +1366,48 @@ mod tests {
             }
         }
         rows.clear();
+    }
+
+    #[test]
+    fn linear_shadow_atlas_b_targets_both_screenspace_writers_and_affects_digest() {
+        let p_plain = cs_program(false, [64, 1, 1]);
+        let mut digests = Vec::new();
+        for hash in [0xeb9a_057a_81d1_8c42, 0xe6ac_855a_4cdd_b16d] {
+            let l = lowering_of(hash);
+            assert_eq!(l.linear_shadow_atlas_b, Some((5, 88)), "hash {hash:016x}");
+            let mut tags = Vec::new();
+            let d = rules_digest(hash, Some(&p_plain), Rules::default(), true, Some(&mut tags));
+            assert_eq!(tags, vec![4], "hash {hash:016x} must emit only tag 4 for plain program");
+            assert_ne!(d, NO_RULES);
+            digests.push(d);
+        }
+        assert_eq!(digests[0], digests[1]);
+        assert_eq!(lowering_of(0).linear_shadow_atlas_b, None);
+        assert_eq!(rules_digest(0, Some(&p_plain), Rules::default(), true, None), NO_RULES);
+        assert_ne!(
+            digests[0],
+            rules_digest(0x9991e29feaa26e3e, Some(&p_plain), Rules::default(), true, None)
+        );
+
+        let digest_of = |l: Lowering| {
+            let mut f = Feed(blake3::Hasher::new());
+            f.u64(4);
+            feed_lowering_fields(l, &mut f);
+            *f.0.finalize().as_bytes()
+        };
+        let base = digest_of(Lowering::default());
+        let atlas_b = digest_of(Lowering {
+            linear_shadow_atlas_b: Some((5, 88)),
+            ..Lowering::default()
+        });
+        let uint_buf = digest_of(Lowering {
+            uint_buffer: Some((5, 88)),
+            ..Lowering::default()
+        });
+        assert_ne!(atlas_b, base);
+        assert_ne!(atlas_b, uint_buf);
+        assert_ne!(atlas_b, NO_RULES);
+        assert_eq!(atlas_b, digests[0]);
     }
 }
 

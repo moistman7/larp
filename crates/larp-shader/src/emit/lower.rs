@@ -65,6 +65,10 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    #[cfg(test)]
+    pub(super) shadow_atlas_b_repacks: Vec<(u8, u32)>,
+    #[cfg(test)]
+    pub(super) texture_store_eval: Vec<([u32; 256], bool)>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -529,6 +533,9 @@ struct Lower<'a> {
     /// accesses lowered so.
     half_views: std::collections::BTreeSet<(u8, u32)>,
     half_accesses: u32,
+    linear_shadow_atlas_b: Option<(u8, u32)>,
+    #[cfg(test)]
+    shadow_atlas_b_repacks: Vec<(u8, u32)>,
     /// Tables' constant views read, by table place
     /// ([`super::HostShader::constant_reads`]): the end of the bytes read
     /// at fixed offsets, and the reads at computed ones.
@@ -3096,6 +3103,9 @@ impl<'a> Lower<'a> {
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
             half_accesses: 0,
+            linear_shadow_atlas_b: super::by_hash::current_lowering().linear_shadow_atlas_b,
+            #[cfg(test)]
+            shadow_atlas_b_repacks: Vec::new(),
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
@@ -3919,6 +3929,8 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let texture_store_eval = self.s.m.texture_store_eval();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3928,6 +3940,10 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            shadow_atlas_b_repacks: std::mem::take(&mut self.shadow_atlas_b_repacks),
+            #[cfg(test)]
+            texture_store_eval,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -13125,6 +13141,28 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, x)
     }
 
+    /// Repacks one console 6+2 `sqrt(v)` constant-cost local shadow byte
+    /// (`(class << 6) | round(63 * sqrt(v))`) into the linear final-atlas
+    /// layout (`(round(63 * v) << 2) | class`), bitcast to `f32` for
+    /// `textureStore.f32`.
+    fn repack_linear_shadow_atlas_b(&mut self, raw: V) -> V {
+        let c = self.cur;
+        let k63 = self.s.m.i32(63);
+        let k31 = self.s.m.i32(31);
+        let k2 = self.s.m.i32(2);
+        let k6 = self.s.m.i32(6);
+        let k3 = self.s.m.i32(3);
+        let s = self.s.m.bin(c, Bin::And, raw, k63);
+        let sq = self.s.m.bin(c, Bin::Mul, s, s);
+        let rounded = self.s.m.bin(c, Bin::Add, sq, k31);
+        let vis = self.s.m.bin(c, Bin::UDiv, rounded, k63);
+        let shifted = self.s.m.bin(c, Bin::Shl, vis, k2);
+        let cls_raw = self.s.m.bin(c, Bin::LShr, raw, k6);
+        let cls = self.s.m.bin(c, Bin::And, cls_raw, k3);
+        let packed = self.s.m.bin(c, Bin::Or, shifted, cls);
+        self.s.m.cast(c, Cast::Bitcast, packed, self.s.t.f32)
+    }
+
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -13322,7 +13360,26 @@ impl<'a> Lower<'a> {
             let Operand::Vector { reg, .. } = *data else {
                 return Err("image store data");
             };
+            let repack_shadow_atlas_b = if !*d16
+                && let Some(target) = self.linear_shadow_atlas_b
+            {
+                self.used_kind(src).and_then(|u| {
+                    (u.kind == ResourceType::Uav
+                        && (u.user_data, u.table_offset_dwords) == target
+                        && self.table_place(src).is_some_and(|(slot, dword)| {
+                            slot == u.slot && dword == u.table_offset_dwords
+                        }))
+                    .then_some(target)
+                })
+            } else {
+                None
+            };
+            #[cfg(test)]
+            if let Some(place) = repack_shadow_atlas_b {
+                self.shadow_atlas_b_repacks.push(place);
+            }
             let mut vals = Vec::new();
+            let mut repacked: Option<(V, V)> = None;
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
@@ -13336,6 +13393,16 @@ impl<'a> Lower<'a> {
                     let f32t = self.s.t.f32;
                     self.s
                         .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                } else if repack_shadow_atlas_b.is_some() {
+                    let raw = self.i32_of(v)?;
+                    match repacked {
+                        Some((prev, out)) if prev == raw => out,
+                        _ => {
+                            let out = self.repack_linear_shadow_atlas_b(raw);
+                            repacked = Some((raw, out));
+                            out
+                        }
+                    }
                 } else {
                     self.float_of(v)?
                 });
