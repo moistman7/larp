@@ -423,6 +423,14 @@ mod tests {
             viewport_rect((3440, 1440), true, true, 0.75),
             Some((0.0, 540.0, 2880.0, 1620.0)),
         );
+        assert_eq!(
+            viewport_rect((5120, 1440), true, true, 1.0),
+            Some((0.0, 0.0, 3840.0, 2160.0)),
+        );
+        assert_eq!(
+            viewport_rect((3840, 2160), true, true, 1.0),
+            viewport_rect((3840, 2160), true, false, 1.0),
+        );
         let (left, top, width, height) = viewport_rect((3440, 1440), true, false, 1.0).unwrap();
         assert!((left - 491.16).abs() < 0.02);
         assert_eq!(top, 0.0);
