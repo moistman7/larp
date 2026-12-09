@@ -877,26 +877,27 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// A point sample through an immediate sampler whose truncation bit is clear reads the
-    /// texel the console's does (rounded to a 1/256 grid of a texel, ties to even, then
-    /// truncated): at u = n * (1 / w), the corners the title's shadow min/max mips read (the
-    /// host read n - 1 there for most n on NVIDIA), and 1/1024 and 1/256 of a texel below each
-    /// edge (texel n and n - 1; any truncating host, WARP too, reads n - 1 at the first without
-    /// the move, and a step of 1/128 reads n at the second). Each at the level the host reads: named, with the sampler's bias, within the
-    /// sampler's levels, and within a view of fewer levels.
+    /// In a program `by_hash::ROUNDED_POINT_SAMPLES` names (the test stands in for one with
+    /// an override), a point sample through an immediate sampler whose truncation bit is clear
+    /// reads the texel a 1/256 grid of a texel rounds to (ties to even, then truncated): at
+    /// u = n * (1 / w), the corners the title's shadow min/max mips read (the host read n - 1
+    /// there for most n on NVIDIA), and below each edge by 1/1024 and 1/560 of a texel (texel
+    /// n) and by 1/480 and 1/256 (texel n - 1). Any truncating host, WARP too, reads n - 1 at
+    /// the first two without the move, and a step outside 1/560 to 1/480 misses one pair. Each
+    /// at the level the host reads: named (`image_sample_l`) or 0 (`image_sample_lz`), with the
+    /// sampler's bias, within the sampler's levels, and within a view of fewer levels.
     #[test]
     fn point_samples_on_a_texel_edge_read_the_texel_after_it() {
         use super::super::by_hash::{Lowering, set_test_lowering};
 
-        // Lowered as a program `by_hash::ROUNDED_POINT_SAMPLES` names.
         struct Restore(Option<Lowering>);
         impl Drop for Restore {
             fn drop(&mut self) {
                 set_test_lowering(self.0);
             }
         }
-        let _restore =
-            Restore(set_test_lowering(Some(Lowering { rounded_points: true, ..Lowering::default() })));
+        let listed = Lowering { rounded_points: true, ..Lowering::default() };
+        let _restore = Restore(set_test_lowering(Some(listed)));
         // A 1D row in a 2D texture. Its mips have widths 80, 40 and 20.
         let typed = Typed {
             slot: 1,
@@ -905,42 +906,51 @@ mod gpu {
             view: TestView::Texture { width: 80, levels: 3 },
         };
         let mut wrong = Vec::new();
-        // (named LOD, bias in 1/256 units, minimum mip, maximum mip, expected mip).
-        for (lod, bias, min_mip, max_mip, mip) in [
-            (0.0f32, 0, 0, 2, 0),
-            (2.0, 0, 0, 2, 2),
-            (0.5, 0, 0, 2, 1),
-            (0.0, 512, 0, 2, 2),
-            (0.0, 0, 2, 2, 2),
-            (2.0, 0, 0, 1, 1),
-            (8.0, 0, 0, 12, 2),
+        // (`_lz`, named LOD, bias in 1/256 units, minimum mip, maximum mip, expected mip).
+        for (lz, lod, bias, min_mip, max_mip, mip) in [
+            (false, 0.0f32, 0, 0, 2, 0),
+            (false, 2.0, 0, 0, 2, 2),
+            (false, 0.5, 0, 0, 2, 1),
+            (false, 0.0, 512, 0, 2, 2),
+            (false, 0.0, 0, 2, 2, 2),
+            (false, 2.0, 0, 0, 1, 1),
+            (false, 8.0, 0, 0, 12, 2),
+            (true, 0.0, 0, 0, 2, 0),
+            (true, 0.0, 512, 0, 2, 2),
+            (true, 0.0, 0, 2, 2, 2),
         ] {
-            // Load the image from the heap, then sample at (v1, v2), level v3,
+            // Load the image from the heap, then sample at (v1, v2), level v3 unless `_lz`,
             // through an immediate clamp sampler with point filters.
             let mut body = vec![s_mov_b32(7, 0x80)];
             body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
-            for (reg, word) in [(20, 0x92), (21, min_mip << 8 | max_mip << 20), (22, 1 << 26 | bias)] {
+            let words = [(20, 0x92), (21, min_mip << 8 | max_mip << 20), (22, 1 << 26 | bias)];
+            for (reg, word) in words {
                 body.extend([s_mov_b32(reg, 0xFF), word]);
             }
             body.push(s_mov_b32(23, 0x80));
-            body.extend([0xF090_0108, 1 | 3 << 16 | 5 << 21]);
+            let op: u32 = if lz { 0x27 } else { 0x24 };
+            body.extend([0x3C << 26 | op << 18 | 0x108, 1 | 3 << 16 | 5 << 21]);
             let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
 
             let width = (80 >> mip) as u32;
             let w = width as f32;
             let case = |u: f32| [u.to_bits(), 0.5f32.to_bits(), lod.to_bits(), 32];
+            let below = [1024.0, 560.0, 480.0, 256.0];
             let cases: Vec<_> = (0..width)
                 .map(|n| case(n as f32 * (1.0 / w)))
-                .chain((1..width).flat_map(|n| {
-                    [case((n as f32 - 1.0 / 1024.0) / w), case((n as f32 - 1.0 / 256.0) / w)]
-                }))
+                .chain((1..width).flat_map(|n| below.map(|d| case((n as f32 - 1.0 / d) / w))))
                 .collect();
+            let name = if lz { "_lz" } else { "_l" };
             run_cases_with(&shader, &cases, Some(typed), |backend, [u, ..], got| {
                 let u = f32::from_bits(u);
                 let scaled = f64::from(u) * f64::from(width);
                 let texel = ((scaled * 256.0).round_ties_even() / 256.0).floor() as f32;
                 if got != texel.to_bits() {
-                    wrong.push(format!("{backend}: lod={lod} bias={bias}/256 range={min_mip}..{max_mip} mip={mip} u={u}: read {}, expected {texel}", f32::from_bits(got)));
+                    let got = f32::from_bits(got);
+                    wrong.push(format!(
+                        "{backend}: image_sample{name} lod={lod} bias={bias}/256 \
+                         range={min_mip}..{max_mip} mip={mip} u={u}: read {got}, expected {texel}"
+                    ));
                 }
             });
         }

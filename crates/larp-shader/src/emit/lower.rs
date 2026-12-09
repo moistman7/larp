@@ -13567,12 +13567,13 @@ impl<'a> Lower<'a> {
                 }
             }
             // A point sampler of the console with its truncation bit clear (word 0, bit 27) rounds
-            // the scaled coordinate to nearest-even on a grid of a texel, then drops the fraction
-            // (Mesa's RADV reads the bit so, commit 58f25098); the host's (D3D's) truncates. PC
-            // RDNA2 (gfx1036) point samples read back a grid of 1/256 of a texel, D3D's 8 subtexel
-            // bits: (5 - 1/128) / 32 reads texel 4 there, which a 1/64 grid would round to 5. On
-            // NVIDIA, u = n * (1 / w) a few ULPs above an edge reads the texel before it, where the
-            // console rounds to the one after.
+            // the scaled coordinate to nearest-even on a grid of a texel, then drops the fraction;
+            // the host's (D3D's) truncates. Mesa's RADV reads the bit so (commit 58f25098), but its
+            // message's 1/64 grid does not fit the hardware: PC RDNA2 (gfx1036) point samples read
+            // back a grid of 1/256 of a texel, D3D's 8 subtexel bits, and (5 - 1/128) / 32 reads
+            // texel 4 there, which a 1/64 grid would round to 5. On NVIDIA, u = n * (1 / w) a few
+            // ULPs above an edge reads the texel before it, where the console rounds to the one
+            // after.
             //
             // For the programs `by_hash::ROUNDED_POINT_SAMPLES` names (each entry says which of its
             // samples read at edges and what the texel before breaks), the coordinates move up by
@@ -13580,8 +13581,9 @@ impl<'a> Lower<'a> {
             // coordinates within 1/512 of a texel below an edge, which a rounding grid of 1/256 or
             // coarser sends to the texel after it; a coordinate further below reads what it read
             // before. Every other program truncates as the host does: the grid of the console's own
-            // part is not measured. Unnormalised coordinates, implicit levels, gathers, and
-            // samplers from the heap or chosen by control flow are left alone.
+            // part is not measured. Unnormalised coordinates, implicit levels, cubes, gathers,
+            // samplers with a linear mip filter, and samplers from the heap or chosen by control
+            // flow are left alone.
             if op == 62
                 && super::by_hash::current_lowering().rounded_points
                 && !*unorm
@@ -16065,7 +16067,8 @@ mod int_image_load_tests {
         use super::super::by_hash::{Lowering, enter_lowering};
 
         let divisions = |listed: bool, word0, word2| {
-            let _lowering = enter_lowering(Lowering { rounded_points: listed, ..Lowering::default() });
+            let lowering = Lowering { rounded_points: listed, ..Lowering::default() };
+            let _lowering = enter_lowering(lowering);
             let mut sampler = Vec::new();
             for (reg, word) in [(24, word0), (25, 0), (26, word2), (27, 0)] {
                 sampler.extend([s_mov_b32(reg, 0xFF), word]);
