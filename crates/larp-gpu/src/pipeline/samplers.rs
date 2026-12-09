@@ -97,7 +97,11 @@ const GENERATION: u32 = 1;
 /// driver keeps the places.
 struct Made {
     samplers: Vec<Words>,
+    /// How many of the seed list [`prime`] placed: all, or those before the
+    /// first one the driver refused.
     seeded_len: usize,
+    /// How long the seed list was ([`seed_samplers`]).
+    seed_len: usize,
     _roots: Vec<ID3D12RootSignature>,
 }
 
@@ -115,35 +119,45 @@ fn seed_samplers(prime_aniso16: bool) -> Vec<Words> {
     }
 }
 
-/// Makes the title's samplers in their order. Called right after the device
-/// is made, before anything else has a static sampler.
+/// Gives the driver `seeded` in order through `make` until it refuses one:
+/// how many it placed, and the refused sampler with its error. A refused
+/// sampler may have taken a place, so the ones after it are not made then.
+fn prime_list<'a, E>(seeded: &'a [Words], mut make: impl FnMut(&Words) -> Result<(), E>) -> (usize, Option<(&'a Words, E)>) {
+    for (placed, w) in seeded.iter().enumerate() {
+        if let Err(e) = make(w) {
+            return (placed, Some((w, e)));
+        }
+    }
+    (seeded.len(), None)
+}
+
+/// Makes the title's samplers in their order, up to the first one the driver
+/// refuses, and keeps those placed (larpcity/larp#3431: before, one refusal
+/// dropped the whole list and every blob with a static sampler was compiled
+/// at every start). Called right after the device is made, before anything
+/// else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let seeded = seed_samplers(crate::sampler::aniso_16_active());
-    let seeded_len = seeded.len();
-    let mut roots = Vec::with_capacity(seeded_len);
-    for w in &seeded {
-        match root_with(device, w) {
-            Ok(root) => roots.push(root),
-            Err(e) => {
-                // The places after it would be off: [`places`] then names
-                // every blob for this run alone.
-                tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made {
-                    samplers: Vec::new(),
-                    seeded_len: 0,
-                    _roots: roots,
-                }));
-                return;
-            }
-        }
+    let mut seeded = seed_samplers(crate::sampler::aniso_16_active());
+    let seed_len = seeded.len();
+    let mut roots = Vec::with_capacity(seed_len);
+    let (placed, refused) = prime_list(&seeded, |w| root_with(device, w).map(|root| roots.push(root)));
+    match refused {
+        Some((w, e)) => tracing::warn!(
+            error = %e,
+            sampler = ?w,
+            placed,
+            "static samplers: one was refused, the order ends before it this run; pipelines with it or a later one are compiled at every start"
+        ),
+        None => tracing::info!(samplers = placed, "static samplers: made first, in a fixed order (NVIDIA)"),
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
+    seeded.truncate(placed);
     let _ = MADE.set(Mutex::new(Made {
         samplers: seeded,
-        seeded_len,
+        seeded_len: placed,
+        seed_len,
         _roots: roots,
     }));
 }
@@ -183,7 +197,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         return Vec::new();
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    let Made { samplers: made_samplers, seeded_len, _roots: roots } = &mut *made;
+    let Made { samplers: made_samplers, seeded_len, _roots: roots, .. } = &mut *made;
     let seeded_len = *seeded_len;
     let (name, run_own) = places_in(made_samplers, seeded_len, samplers, |w| {
         tracing::warn!(sampler = ?w, "static samplers: one not in the list, its pipelines are compiled at every start");
@@ -212,19 +226,25 @@ pub(crate) fn take_run_own() -> bool {
 }
 
 /// What [`places`] puts in this run's names, for the identity of the
-/// pipelines' warm manifest (`super::manifest`): nothing where the order does
-/// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this
-/// run's own places when it refused one.
-pub(crate) fn identity() -> &'static [u8] {
+/// pipelines' warm manifest (`super::manifest`): unordered where the order
+/// does not matter, the places of the list when [`prime`] placed it whole,
+/// and with how many it placed when it refused one, so that a run refusing
+/// the same sampler at every start keeps its manifest and runs that placed
+/// different numbers never read each other's.
+pub(crate) fn identity() -> Vec<u8> {
     let Some(made) = MADE.get() else {
-        return b"unordered";
+        return b"unordered".to_vec();
     };
     let made = made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.samplers.starts_with(&TITLE) {
-        b"title places"
-    } else {
-        b"this run's places"
+    identity_of(made.seeded_len, made.seed_len)
+}
+
+fn identity_of(placed: usize, seed_len: usize) -> Vec<u8> {
+    let mut identity = b"title places".to_vec();
+    if placed < seed_len {
+        identity.extend((placed as u32).to_le_bytes());
     }
+    identity
 }
 
 /// A number of this run's own.
@@ -398,7 +418,7 @@ mod tests {
         let seeded_len = made.len();
         assert!(made.starts_with(&TITLE), "identity() keeps b\"title places\"");
 
-        // Every original TITLE sampler keeps its original 0..25 place with zero run() fallback.
+        // Every original TITLE sampler keeps its original 0..27 place with zero run() fallback.
         for (i, w) in TITLE.iter().enumerate() {
             let (name, run_own) = places_in(&mut made, seeded_len, &[sampler(w)], |_| panic!("unexpected new sampler"));
             assert_eq!(name, [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &(i as u32).to_le_bytes()].concat());
@@ -448,10 +468,10 @@ mod tests {
         let mut made = seed_samplers(false);
         let seeded_len = made.len();
         assert_eq!(seeded_len, TITLE.len());
-        assert_eq!(made.len(), 25);
+        assert_eq!(made.len(), 27);
         assert_eq!(seed_samplers(true).len(), TITLE.len() + TITLE_ANISO16.len());
 
-        // Original TITLE samplers stay deterministic at 0..25 with zero run() fallback.
+        // Original TITLE samplers stay deterministic at 0..27 with zero run() fallback.
         for (i, w) in TITLE.iter().enumerate() {
             let (name, run_own) = places_in(&mut made, seeded_len, &[sampler(w)], |_| panic!("unexpected new sampler"));
             assert_eq!(name, [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &(i as u32).to_le_bytes()].concat());
@@ -459,12 +479,12 @@ mod tests {
         }
 
         // When TITLE_ANISO16 was NOT primed (`seeded_len == TITLE.len()`), a 16x sampler
-        // dynamically landing at slot 25 must NOT be misclassified as seeded.
+        // dynamically landing at slot 27 must NOT be misclassified as seeded.
         let mut added = 0usize;
         let (prom_places, prom_run_own) =
             places_in(&mut made, seeded_len, &[sampler(&TITLE_ANISO16[0])], |_| added += 1);
         assert_eq!(added, 1);
-        assert!(prom_run_own, "unprimed 16x sampler at slot 25 must carry run() suffix");
+        assert!(prom_run_own, "unprimed 16x sampler at slot 27 must carry run() suffix");
         assert_eq!(prom_places.len(), 14 + 4 + 4 + 16);
         assert_eq!(made.len(), TITLE.len() + 1);
     }
@@ -500,5 +520,41 @@ mod tests {
         assert!(!take_run_own());
         // Samplers made past the list leave the identity as it was.
         assert_eq!(identity(), b"title places");
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_places_before_it() {
+        let seeded: Vec<Words> = TITLE.iter().chain(&TITLE_ANISO16).copied().collect();
+        for refused in 0..seeded.len() {
+            let mut asked = 0;
+            let (placed, why) = prime_list(&seeded, |_| {
+                asked += 1;
+                if asked == refused + 1 { Err(()) } else { Ok(()) }
+            });
+            assert_eq!(placed, refused);
+            assert_eq!(why.map(|(w, _)| *w), Some(seeded[refused]));
+            assert_eq!(asked, refused + 1, "nothing is made after a refusal");
+            // The places before it are shared; the refused one, met at its
+            // own index, is this run's own.
+            let mut made = seeded[..placed].to_vec();
+            for (i, w) in seeded[..placed].iter().enumerate() {
+                let (name, run_own) = places_in(&mut made, placed, &[sampler(w)], |_| panic!("unexpected new sampler"));
+                assert!(!run_own, "place {i}");
+                assert_eq!(&name[18..22], &(i as u32).to_le_bytes());
+            }
+            let (_, run_own) = places_in(&mut made, placed, &[sampler(&seeded[refused])], |_| {});
+            assert!(run_own);
+        }
+        assert_eq!(prime_list::<()>(&seeded, |_| Ok(())).0, seeded.len());
+    }
+
+    #[test]
+    fn identity_says_how_many_were_placed() {
+        for seed_len in [TITLE.len(), TITLE.len() + TITLE_ANISO16.len()] {
+            assert_eq!(identity_of(seed_len, seed_len), b"title places");
+            let part = identity_of(25, seed_len);
+            assert_eq!(part, [b"title places".as_slice(), &25u32.to_le_bytes()].concat());
+            assert_ne!(part, identity_of(26, seed_len));
+        }
     }
 }
