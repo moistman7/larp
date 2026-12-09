@@ -471,60 +471,6 @@ impl Module {
         }).collect()
     }
 
-    /// Evaluates each `dx.op.textureStore.f32` call's channel-0 payload over
-    /// `0..=255` (substituting any cbuffer extract with the input value) and
-    /// reports whether all four stored channels share the same SSA value.
-    #[cfg(test)]
-    pub(super) fn texture_store_eval(&self) -> Vec<([u32; 256], bool)> {
-        fn eval(m: &Module, v: V, input: u32) -> Option<u32> {
-            match v {
-                V::Const(_) => m.int_value(v).map(|x| x as u32),
-                V::Inst(i) => match &m.insts[i as usize].op {
-                    Op::Cast(Cast::Bitcast, x) => eval(m, *x, input),
-                    Op::Bin(op, a, b) => {
-                        let (x, y) = (eval(m, *a, input)?, eval(m, *b, input)?);
-                        Some(match op {
-                            Bin::Add => x.wrapping_add(y),
-                            Bin::Sub => x.wrapping_sub(y),
-                            Bin::Mul => x.wrapping_mul(y),
-                            Bin::UDiv => x.checked_div(y)?,
-                            Bin::Shl => x.wrapping_shl(y),
-                            Bin::LShr => x.wrapping_shr(y),
-                            Bin::And => x & y,
-                            Bin::Or => x | y,
-                            Bin::Xor => x ^ y,
-                            _ => return None,
-                        })
-                    }
-                    Op::Extract(V::Inst(src), _) => match &m.insts[*src as usize].op {
-                        Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.cbufferLoad") => {
-                            Some(input)
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        self.insts
-            .iter()
-            .filter_map(|inst| {
-                let Op::Call(func, args) = &inst.op else { return None };
-                if self.funcs[*func as usize].name != "dx.op.textureStore.f32" {
-                    return None;
-                }
-                let ch0 = *args.get(5)?;
-                let shared = args.get(5..9).is_some_and(|ch| ch.iter().all(|&v| v == ch0));
-                let mut out = [0u32; 256];
-                for (i, slot) in out.iter_mut().enumerate() {
-                    *slot = eval(self, ch0, i as u32)?;
-                }
-                Some((out, shared))
-            })
-            .collect()
-    }
-
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
