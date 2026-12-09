@@ -271,6 +271,11 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    // From Lumice/warp-linux by way of larp-zen3 and larp frontier RC8: more parallel-for batch
+    // contexts (the int3 at title+0x8F67E7, LARP_JOBPOOL_SCALE) and the vehicle pool's free-list
+    // walks guarded (a freeze, LARP_VEH_FREELIST_GUARD).
+    crate::jobpool::install(&hash, image.base());
+    crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
