@@ -373,7 +373,7 @@ impl Feed {
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
         let seq = next_seq();
-        let merged = merge_if_next(&mut self.queued, seq, |q| q.seq, |prev| {
+        let merged = merge_if_next(&mut self.queued, seq, |q| last_seq(q.seq, q.pieces), |prev| {
             if prev.buffer == buffer
                 && let Some(merged_len) =
                     can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
@@ -449,13 +449,21 @@ fn next_seq() -> u64 {
 }
 
 /// Merges a copy numbered `seq` into `queue`'s last copy (`merge`, which
-/// changes it only when it returns true) when `seq` directly follows that
-/// copy's number: a merged copy keeps the earlier number, so it may merge only
+/// changes it only when it returns true) when `seq` directly follows the
+/// last number merged into that copy (`seq_of`, see [`last_seq`]): a merged
+/// copy keeps the earlier number, so it may merge only
 /// when no copy anywhere was numbered between the two. `seq` must be taken
 /// with [`next_seq`] before the call, not read from [`SEQ`]: the reservation is
 /// one atomic step in the counter's order, where a load could miss a number
 /// another shard took just before and let a later copy jump ahead of it.
 /// False when not merged; the caller then queues the copy under `seq`.
+/// The number of the last copy merged into a queued copy numbered `seq` that
+/// holds `pieces` copies: merges take consecutive numbers (see
+/// [`merge_if_next`]), so a copy of three pieces numbered 7 ends at 9.
+fn last_seq(seq: u64, pieces: u32) -> u64 {
+    seq + u64::from(pieces.max(1)) - 1
+}
+
 fn merge_if_next<T>(queue: &mut [T], seq: u64, seq_of: impl Fn(&T) -> u64, merge: impl FnOnce(&mut T) -> bool) -> bool {
     match queue.last_mut() {
         Some(prev) if seq_of(prev) + 1 == seq => merge(prev),
@@ -578,7 +586,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
     if check_on() {
         return false;
     }
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, stop) = range();
     if stop == 0 {
         return false;
     }
@@ -625,7 +633,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                         // generation (a submission takes the queue and moves the generation with
                         // this lock held).
                         let seq = next_seq();
-                        let merged = merge_if_next(&mut s.queued, seq, |q| q.seq, |prev| {
+                        let merged = merge_if_next(&mut s.queued, seq, |q| last_seq(q.seq, q.pieces), |prev| {
                             if prev.buffer == buffer
                                 && let Some(merged) = can_coalesce_span(
                                     prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len,
@@ -1041,7 +1049,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     }
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, stop) = range();
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
@@ -1119,6 +1127,16 @@ pub fn written(address: usize, len: usize, event: Event) {
     }
 }
 
+/// The fed heap's `(start, end)`; `end` is 0 until the heap is known. `end` is
+/// read first: `fill` releases `RANGE[0]` before `RANGE[1]`, so a nonzero end
+/// means its start is in place. Read the other way round, a first publish could
+/// pair a start of 0 with a real end and send a title address as an offset.
+fn range() -> (usize, usize) {
+    let end = RANGE[1].load(Ordering::Acquire) as usize;
+    let start = RANGE[0].load(Ordering::Acquire) as usize;
+    (start, end)
+}
+
 /// The layer itself wrote title memory `[at, at + len)` on the CPU (a value
 /// a title list writes when it has run, what a card wrote put back, a title
 /// copy carried out in memory: `crate::watch::our_write`,
@@ -1126,7 +1144,7 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, end) = range();
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
     }
@@ -2850,4 +2868,21 @@ mod tests {
         assert_eq!(checked, WRITERS * EACH);
         drop(uploads);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn merge_if_next_merges_a_run_of_more_than_two() {
+    // (first number, pieces), as `Queued` keeps them.
+    let mut q = vec![(10u64, 1u32)];
+    for seq in 11..15 {
+        let merged = merge_if_next(&mut q, seq, |&(s, p)| last_seq(s, p), |prev| {
+            prev.1 += 1;
+            true
+        });
+        assert!(merged, "copy {seq} should join the run");
+    }
+    assert_eq!(q, [(10, 5)]);
+    // A number taken elsewhere in between ends the run.
+    assert!(!merge_if_next(&mut q, 16, |&(s, p)| last_seq(s, p), |_| true));
 }
