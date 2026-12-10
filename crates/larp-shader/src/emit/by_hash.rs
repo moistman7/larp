@@ -645,12 +645,21 @@ pub(super) fn hash(c: &Container) -> u64 {
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_RULE: std::cell::Cell<Option<Rule>> = const { std::cell::Cell::new(None) };
+}
+
 /// The rule for the program in `c`, if it has one.
 pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    #[cfg(test)]
+    if let Some(rule) = TEST_RULE.get() {
+        return Some(rule);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -732,6 +741,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         #[cfg(test)]
         None,
     )
+}
+
+/// Whether an explicit program rule takes precedence over the scalar-load skip retry.
+pub(super) fn has_program_rules(c: &Container, program: &crate::native::NativeProgram) -> bool {
+    let h = hash(c);
+    rules(c) != Rules::default()
+        || rule_of(h).is_some()
+        || lowering_of(h) != Lowering::default()
+        || idle_lds_reads_of(h)
+        || stripped_gone_of(h)
+        || super::sites::listed(h)
+        || code_rules(&program.code).next().is_some()
 }
 
 fn rules_digest(
