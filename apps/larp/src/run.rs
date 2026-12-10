@@ -308,7 +308,7 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
-    crate::weather::install(&hash, image.base());
+    crate::weather::install(&hash, image.base(), image.info().size_of_image as usize);
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
