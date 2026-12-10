@@ -6688,7 +6688,7 @@ impl State {
                 view,
             };
         }
-        Some((chunk, offset, to.cast()))
+        Some((chunk, offset, to))
     }
 
     /// `words` written into `list`'s scratch memory ([`State::place`]):
