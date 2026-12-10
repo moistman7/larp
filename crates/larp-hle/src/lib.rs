@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+mod achievements;
 pub mod firstperson;
 pub mod fov;
 mod host;

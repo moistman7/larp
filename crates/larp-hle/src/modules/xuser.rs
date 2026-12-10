@@ -231,13 +231,15 @@ extern "system" fn token_async(
     // Local: every request the title's Xbox Live code wants to make, said at
     // info so a release build's play.log shows it (achievement unlocks or
     // in-game events go this way). The token is still refused.
-    let body = if body.is_null() || body_size == 0 {
-        String::new()
+    let bytes: &[u8] = if body.is_null() || body_size == 0 {
+        &[]
     } else {
         // SAFETY: the caller's body, `body_size` bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) };
-        request_body_text(bytes)
+        unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) }
     };
+    // The title's own achievement progress, kept for trackers.
+    crate::achievements::reported(&url, &String::from_utf8_lossy(bytes));
+    let body = request_body_text(bytes);
     if TOKEN_REQUESTS_SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < TOKEN_REQUESTS_SAY_AT_MOST {
         tracing::info!(
             method = text(method).unwrap_or_default(),
