@@ -721,6 +721,11 @@ struct Lower<'a> {
     gone_slot: Option<u32>,
     /// This thread's dword of those (made in the entry block).
     gone_own: Option<V>,
+    /// By hash ([`super::by_hash::Lowering::pair_sync`]): the first of the LDS dwords the host
+    /// waves of a group count their meetings in, one each, and how many ([`Self::pair_meet`]).
+    pair_slot: Option<(u32, u32)>,
+    /// This host wave's counter and its partner's (made in the entry block).
+    pair_own: Option<(V, V)>,
     /// Per IR block: every lane runs it ([`all_lane_blocks`]); with `left` only.
     every: &'a Option<Vec<bool>>,
     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
@@ -2329,6 +2334,9 @@ thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: the group barriers [`Lower::group_sync`] made outside the
+    /// entry block, and the meetings of two host waves ([`Lower::pair_meet`]) it made instead.
+    pub(super) static TEST_MEETINGS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 /// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
@@ -2842,6 +2850,7 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
+        let mut pair_slot: Option<(u32, u32)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -3003,6 +3012,16 @@ impl<'a> Lower<'a> {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
+                // by hash: a meeting counter per host wave, for the two host waves of a console
+                // wave to meet each other alone (`pair_meet`)
+                if super::by_hash::current_lowering().pair_sync
+                    && group > 64
+                    && exchange.as_ref().is_some_and(|e| !e.1)
+                {
+                    let n = group.div_ceil(32);
+                    pair_slot = Some((s.lds_dwords, n));
+                    s.lds_dwords += n;
+                }
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
@@ -3194,6 +3213,8 @@ impl<'a> Lower<'a> {
             wavewise,
             gone_slot,
             gone_own: None,
+            pair_slot,
+            pair_own: None,
             span: None,
             live_guards: HashMap::new(),
             round16: &fixed.round16,
@@ -5724,6 +5745,14 @@ impl<'a> Lower<'a> {
         let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
         self.s.m.store(e, ptr, zero);
+        // (the meeting counters start at 0 before any host wave counts in them)
+        if let Some((first, n)) = self.pair_slot {
+            for w in 0..n {
+                let k = self.s.m.i32(first + w);
+                let ptr = self.s.m.element(e, lds, k);
+                self.s.m.store(e, ptr, zero);
+            }
+        }
         self.group_sync(e);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
@@ -5772,12 +5801,92 @@ impl<'a> Lower<'a> {
         cl
     }
 
-    /// A group barrier with an LDS fence in `block`.
+    /// A group barrier with an LDS fence in `block`. With `pair_slot`, outside the entry
+    /// block, the two host waves of the console wave meet each other instead
+    /// ([`Self::pair_meet`]).
     fn group_sync(&mut self, block: usize) {
         self.meets.push(self.ir_block(block));
+        if self.pair_slot.is_some() && block != self.s.entry {
+            #[cfg(test)]
+            TEST_MEETINGS.set({
+                let [group, pair] = TEST_MEETINGS.get();
+                [group, pair + 1]
+            });
+            self.pair_meet(block);
+            return;
+        }
+        #[cfg(test)]
+        if block != self.s.entry {
+            TEST_MEETINGS.set({
+                let [group, pair] = TEST_MEETINGS.get();
+                [group + 1, pair]
+            });
+        }
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// Local change (from Nerr): the two host waves of this thread's console wave meet, and no
+    /// other wave of the group waits: each counts its meetings in its own LDS dword
+    /// (`pair_slot`) and goes on once its partner has counted as many. A group barrier inside
+    /// a loop whose trip count differs between the console waves of a group would be reached a
+    /// different number of times by them; the two halves of one console wave take every
+    /// branch together, so they meet equally often.
+    ///
+    /// LDS written before is seen after (a group-shared fence on both sides). The partner's
+    /// counter is read with an atomic, and the test is taken from the first lane, so the
+    /// whole host wave leaves the wait together. What `block` held so far moves to a block in
+    /// front of the wait ([`super::bitcode::Module::split_head`]), so `block`, open or already
+    /// ended, stays the place for what comes after.
+    fn pair_meet(&mut self, block: usize) {
+        let (first, _) = self.pair_slot.expect("pair_meet without pair_slot");
+        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let lds = self.s.lds();
+        let (own, other) = match self.pair_own {
+            Some(v) => v,
+            None => {
+                let base = self.wave_base().expect("pair_slot without wave_base");
+                let e = self.s.entry;
+                let five = self.s.m.i32(5);
+                let wave = self.s.m.bin(e, Bin::LShr, base, five);
+                let one = self.s.m.i32(1);
+                let partner = self.s.m.bin(e, Bin::Xor, wave, one);
+                let k = self.s.m.i32(first);
+                let own = self.s.m.bin(e, Bin::Add, k, wave);
+                let other = self.s.m.bin(e, Bin::Add, k, partner);
+                self.pair_own = Some((own, other));
+                (own, other)
+            }
+        };
+        self.s.flags |= flags::WAVE_OPS;
+        // what `block` holds so far goes before the wait; what is made in it after, behind it
+        let pre = self.s.m.split_head(block);
+        for b in self.block.iter_mut().filter(|b| **b == Some(block)) {
+            *b = Some(pre);
+        }
+        let fence = self.s.m.i32(8);
+        self.s.op(pre, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+        // the host wave's first lane counts this meeting
+        let lane = self.s.op(pre, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let lead = self.s.op(pre, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+        let is_lead = self.s.m.cmp(pre, pred::EQ, lane, lead);
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let add = self.s.m.select(pre, is_lead, one, zero);
+        let ptr = self.s.m.element(pre, lds, own);
+        let old = self.s.m.atomic(pre, Rmw::Add, ptr, add);
+        let old = self.s.op(pre, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        let mine = self.s.m.bin(pre, Bin::Add, old, one);
+        // wait until the partner has counted as many
+        let lp = self.s.m.new_block();
+        self.s.m.terminate(pre, Term::Br(lp));
+        let ptr = self.s.m.element(lp, lds, other);
+        let seen = self.s.m.atomic(lp, Rmw::Or, ptr, zero);
+        let seen = self.s.op(lp, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[seen]);
+        let ahead = self.s.m.bin(lp, Bin::Sub, seen, mine);
+        let met = self.s.m.cmp(lp, pred::SGE, ahead, zero);
+        self.s.m.terminate(lp, Term::CondBr(met, block, lp));
+        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
     }
 
     /// The IR block whose lowering made DXIL block `block`: the block being lowered, or an
@@ -6077,7 +6186,12 @@ impl<'a> Lower<'a> {
             // going differs from the group's in nothing another wave meets: it ends there,
             // or the region's meetings are on every way through it ([`Self::settle_left`]).
             // Else every host wave of the group answers together.
-            let console = group > 64 && group.is_multiple_of(64) && (ends || self.wavewise.contains(&site));
+            // With `pair_slot` the two host waves of a console wave meet only each other, so
+            // the dwords of the group's other console waves are not theirs to read: each console
+            // wave answers for itself, as the console's `s_cbranch_execz` does.
+            let console = group > 64
+                && group.is_multiple_of(64)
+                && (ends || self.wavewise.contains(&site) || self.pair_slot.is_some());
             let own = match self.gone_own {
                 Some(v) => v,
                 None => {

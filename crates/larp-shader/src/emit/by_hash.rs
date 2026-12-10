@@ -510,6 +510,9 @@ pub(super) struct Lowering {
     /// console 6+2 `sqrt(v)` byte stores are repacked to linear visibility
     /// (`(round(63 * v) << 2) | class`): user-data index and table dword.
     pub linear_shadow_atlas_b: Option<(u8, u32)>,
+    /// [`PAIR_SYNCED`]: the two host waves of a console wave meet each other, not the
+    /// group, where the translation makes them meet (`Lower::pair_meet`).
+    pub pair_sync: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -556,8 +559,24 @@ fn lowering_of(h: u64) -> Lowering {
         // the 7 HLSL replacements (#2806, #3096).
         linear_shadow_atlas_b: matches!(h, 0xeb9a_057a_81d1_8c42 | 0xe6ac_855a_4cdd_b16d)
             .then_some((5, 88)),
+        pair_sync: PAIR_SYNCED.contains(&h),
     }
 }
+
+/// Local change (from Nerr 2026.12.10-r6-rc-phys1ks): #432's six tiled sun-shadow programs.
+/// In their stripped form a console wave can leave early while the group's other waves go on
+/// to more group barriers, which D3D12 leaves undefined; it drew blocks of light around
+/// characters with RT on (`fa0bd10a` on an RTX 4090 / 617.42, Windows). Every barrier outside
+/// the entry block becomes a meeting of the two 32-lane host waves of one console wave
+/// (`Lower::pair_meet`), as proposed in #432's discussion.
+const PAIR_SYNCED: [u64; 6] = [
+    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
+    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
+    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
+    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
+    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
+];
 
 thread_local! {
     /// The lowering details of the program being emitted on this thread ([`enter_lowering`]).
@@ -575,6 +594,7 @@ thread_local! {
             uint_buffer: None,
             layer_scaled: &[],
             linear_shadow_atlas_b: None,
+            pair_sync: false,
         }) };
 }
 
@@ -901,6 +921,7 @@ fn feed_lowering_fields(l: Lowering, f: &mut Feed) {
         uint_buffer,
         layer_scaled: _,
         linear_shadow_atlas_b,
+        pair_sync,
     } = l;
     for on in [alike, halves, batch, counted, chosen_samplers] {
         f.bool(on);
@@ -928,6 +949,10 @@ fn feed_lowering_fields(l: Lowering, f: &mut Feed) {
         f.u64(10);
         f.u64(u64::from(user_data));
         f.u32(dword);
+    }
+    // Local change: tag 11 (Nerr uses 9, taken here by `rounded_points`).
+    if pair_sync {
+        f.u64(11);
     }
 }
 

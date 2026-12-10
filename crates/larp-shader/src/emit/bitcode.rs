@@ -754,6 +754,25 @@ impl Module {
         self.blocks[block].term
     }
 
+    /// Moves what `block` holds so far (its phis and instructions) into a new block that every
+    /// branch to `block` now goes to, and returns it: `block` keeps how it ends, and what is
+    /// made in it from now on runs after what the new block ends with. Code that holds `block`
+    /// as the place it adds to goes on adding there. (Local change, from Nerr.)
+    pub fn split_head(&mut self, block: usize) -> usize {
+        let head = self.new_block();
+        self.blocks[head].phis = std::mem::take(&mut self.blocks[block].phis);
+        self.blocks[head].body = std::mem::take(&mut self.blocks[block].body);
+        let to = |t: usize| if t == block { head } else { t };
+        for blk in &mut self.blocks {
+            blk.term = match blk.term {
+                Some(Term::Br(t)) => Some(Term::Br(to(t))),
+                Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, to(t), to(f))),
+                t => t,
+            };
+        }
+        head
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)

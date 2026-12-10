@@ -1699,6 +1699,31 @@ mod gpu {
         }
     }
 
+    /// A wave64 program in a group of two console waves on a 32-lane host reading a lane of
+    /// its other host wave (`v_readlane_b32` of lane 40), as the tiled shadow programs do
+    /// inside loops whose trip count differs between the console waves of a group. Without
+    /// `Lowering::pair_sync` the two host waves exchange through group barriers; with it, no
+    /// group barrier is made outside the entry block, only meetings of the two host waves of
+    /// one console wave, and the DXIL still validates. (Local change, from Nerr.)
+    #[test]
+    fn a_lane_read_across_host_waves_with_pair_sync_makes_no_group_barrier() {
+        let mut body = vec![0xD760_0000 | 20, (128 + 40) << 9 | 256];
+        body.push(vop1(0x001, 0, sgpr(20)));
+        let meetings = |pair_sync: bool| {
+            let details = super::super::by_hash::Lowering { pair_sync, ..Default::default() };
+            let _details = super::super::by_hash::enter_lowering(details);
+            lower::TEST_MEETINGS.set([0; 2]);
+            let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+            build_cs_with(&body, false, [128, 1, 1], true, false);
+            lower::TEST_HOST_WAVE32.set(was);
+            lower::TEST_MEETINGS.get()
+        };
+        let [group, pair] = meetings(false);
+        assert!(group > 0 && pair == 0, "without pair_sync: {group} group barriers, {pair} pair meetings");
+        let [group, pair] = meetings(true);
+        assert!(group == 0 && pair > 0, "with pair_sync: {group} group barriers, {pair} pair meetings");
+    }
+
     /// [`per_lane_skip`] with a group barrier (`s_barrier`) in the skipped region, in a group of
     /// four waves: taking the skip wave-wide would leave the barrier to the waves with a lane
     /// in the region, and the group would wait for the others forever. Not widened: each
