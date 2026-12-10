@@ -1,11 +1,13 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
-//! needs the store service (catalog, consumables, purchase and update
-//! pages, collection ids, update checks) fails with the documented store
-//! network error.
+//! local and active (a full, owned game); the Ultimate Edition upgrade
+//! and its add-on pack are owned by default (LARP_OWNED_ADDONS=0 turns
+//! them off); what needs the store service (catalog, consumables, purchase
+//! and update pages, collection ids, update checks) fails with the
+//! documented store network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::LazyLock;
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
 use super::xgameruntime::{
@@ -44,6 +46,13 @@ pub const INTERFACES: &[Interface] = &[
 
 /// The documented "failed to communicate with the store network".
 pub const NETWORK_ERROR: HRESULT = 0x8924_5301_u32 as i32;
+
+const UE_STORE_ID: &str = "9PN4LLBR8RCH";
+const VCC_STORE_ID: &str = "9PLVSSH8849X";
+
+static OWNED_ADDONS: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("LARP_OWNED_ADDONS").as_deref() != Ok("0")
+});
 
 type This = *const Object;
 type Handle = *const c_void;
@@ -141,18 +150,16 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = *OWNED_ADDONS && (id == UE_STORE_ID || id == VCC_STORE_ID);
+    tracing::debug!(store_id = id, owned, "store: durable query");
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)

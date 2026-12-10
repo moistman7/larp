@@ -56,6 +56,7 @@ $env:LARP_DEFER_LISTS = 'auto'   # translate on larp's own threads when it's fas
 $env:LARP_RT_EXPERIMENTAL = '1'   # ray tracing Q2+ and full-res Q3 (larp-rt-ultra 2.0)
 $env:LARP_RT_SUN_FLOOR = '0'   # keep ray-traced sun shadows at Low when set so: raised to Medium, hair turns see-through against the sun
 $env:LARP_WEATHER_FIX = '1'   # the weather schedule fix (docs/weather.md)
+$env:LARP_OWNED_ADDONS = '1'   # Ultimate Edition: '1' = UE upgrade + add-on pack owned (default); '0' = standard edition only
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
 # $env:LARP_MFG_UNLOCKER = '1'
 $env:LARP_HDR = '1'
