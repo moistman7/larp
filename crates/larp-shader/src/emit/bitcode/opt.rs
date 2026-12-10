@@ -459,7 +459,7 @@ impl Module {
     pub(crate) fn optimise(&mut self, passes: u32) {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
-        let mut dead_clean = false;
+        let dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             // Values merged in one round can make two joins the same in
@@ -467,28 +467,13 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes, effects);
-                let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
-                    let pruned = self.prune();
-                    changed |= pruned;
-                    if changed {
-                        dead_clean = false;
-                    }
-                    if passes & DEAD != 0 && !dead_clean {
-                        // Drop dead ALU and unread phis first so dead diamonds
-                        // become empty trampolines for `simplify_cfg`.
-                        reached = Some(self.drop_dead_insts(effects));
-                        dead_clean = true;
-                    }
-                    let simplified = self.simplify_cfg(reached);
-                    if simplified {
-                        dead_clean = false;
-                    }
-                    changed |= simplified;
-                } else if changed {
-                    dead_clean = false;
+                    changed |= self.prune();
                 }
+                // Local: upstream #3758's `simplify_cfg` stays off (a fork
+                // reverted it for visual artifacts; user's call, 2026-12-10).
+                // Dead code goes once, after the loop, as before #3758.
                 if !changed {
                     break;
                 }
@@ -1317,6 +1302,7 @@ impl Module {
     /// branches (`CondBr(_, t, t)` -> `Br(t)`), threading empty phi-free
     /// trampolines into phi-free targets, and coalescing single-predecessor
     /// unconditional chains (`a: Br(b)` into `a`).
+    #[allow(dead_code)] // off in this build (see `optimise`)
     fn simplify_cfg(&mut self, reached: Option<Vec<bool>>) -> bool {
         let n = self.blocks.len();
         if n <= 1 {
@@ -2638,6 +2624,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "upstream #3758 simplify_cfg is off in this build"]
     fn simplify_cfg_coalesces_chains_dead_diamonds_and_unlocks_cross_block_loads() {
         // 1. Chain `entry -> b1 -> b2` with chained single-pred phis and duplicate
         //    shared loads after an LDS store: coalescing into `entry` unlocks
@@ -2745,6 +2732,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "upstream #3758 simplify_cfg is off in this build"]
     fn simplify_cfg_resolves_descending_block_phi_chain() {
         let mut k = kit();
         let i32t = k.m.int(32);
@@ -2876,6 +2864,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "upstream #3758 simplify_cfg is off in this build"]
     fn simplify_cfg_condbr_same_target_disagreeing_phis_kept() {
         let mut k = kit();
         let i32t = k.m.int(32);
@@ -2907,6 +2896,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "upstream #3758 simplify_cfg is off in this build"]
     fn simplify_cfg_condbr_self_loop_same_target() {
         let mut k = kit();
         let (k0, k1) = (k.m.i32(0), k.m.i32(1));
@@ -2925,6 +2915,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "upstream #3758 simplify_cfg is off in this build"]
     fn simplify_cfg_thread_into_existing_pred_target_phi_free() {
         let mut k = kit();
         let (k0, k1) = (k.m.i32(0), k.m.i32(1));
@@ -2980,6 +2971,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "upstream #3758 simplify_cfg is off in this build"]
     fn simplify_cfg_trampoline_cycle_terminates() {
         let mut k = kit();
         let (k0, k1) = (k.m.i32(0), k.m.i32(1));
@@ -3058,6 +3050,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "upstream #3758 simplify_cfg is off in this build"]
     fn simplify_cfg_coalesces_latch_into_header_self_loop() {
         let mut k = kit();
         let i32t = k.m.int(32);
@@ -3196,6 +3189,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "upstream #3758 simplify_cfg is off in this build"]
     fn optimise_final_dce_runs_after_last_cfg_change() {
         let mut k = kit();
         let (k0, k1) = (k.m.i32(0), k.m.i32(1));
@@ -3242,6 +3236,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "upstream #3758 simplify_cfg is off in this build"]
     fn loads_lanes_reuse_after_coalesce_but_not_across_join() {
         let build_wave_kit = || {
             let mut k = kit();
