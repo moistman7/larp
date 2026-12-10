@@ -594,6 +594,14 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// The places in `textures` of the entries [`zeroes`] picked: each
+    /// is recorded first as a barrier to RENDER_TARGET, its subresources
+    /// cleared to zero, then taken on to the layout the title named
+    /// ([`title_groups`]).
+    zeroed: Vec<usize>,
+    /// The call is on a direct list, the only kind a target can be cleared
+    /// on ([`zeroes`]).
+    direct: bool,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -619,6 +627,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
+    read.zeroed.clear();
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -782,6 +791,9 @@ impl Read {
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((false, at, twin, r.sub));
             }
+        }
+        if self.direct && zeroes(r, &copy.texture) {
+            self.zeroed.push(self.textures.len());
         }
         self.textures.push(Texture {
             sync: [before.2, after.2],
@@ -1032,6 +1044,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
+        // SAFETY: a plain query on a live list.
+        read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         self::read(count, groups, read);
         read.widen();
         read.host_access();
@@ -1064,7 +1078,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            if read.zeroed.is_empty() {
+                record(&list.list7, &read.kept, &read.textures);
+            } else {
+                zero_textures(list, read);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1077,6 +1095,174 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+const SYNC_RENDER_TARGET: u32 = 0x40;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
+
+/// Whether title entry `r` on host texture `texture` takes it out of the
+/// undefined layout with the discard flag straight into a layout the title
+/// only reads it in, on a render target placed in an alias pool's heap
+/// (`crate::poolheap::pooled`). The title does this to textures it then
+/// reads without having written them (the Series S profile's focus view
+/// samples two 1920x1080 targets so every frame):
+/// the console's discard of a compressed target leaves its metadata
+/// saying cleared, and the reads give zero. The host's discard leaves the
+/// memory as it is, here other members' last writes: the focus view drew
+/// them as green and yellow blocks over the top of the picture. A texture
+/// of memory of its own came out right only because its memory was new.
+/// So such a texture is cleared to zero on the host instead (typed render
+/// targets; a typeless one is left as it was).
+fn zeroes(r: &TextureRecord, texture: &ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if !discarded_into_read(r.layout, r.flags) {
+        return false;
+    }
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        && desc.SampleDesc.Count <= 1
+        && !typeless(desc.Format.0 as u32)
+        && crate::poolheap::pooled(texture)
+}
+
+/// An entry from the undefined layout, with the discard flag, into a
+/// layout the title only reads a texture in ([`zeroes`]).
+fn discarded_into_read(layout: [u32; 2], flags: u32) -> bool {
+    layout[0] == LAYOUT_UNDEFINED && flags & 1 != 0 && layout[1] != LAYOUT_UNDEFINED && !written_layout(layout[1])
+}
+
+/// A typeless format (`DXGI_FORMAT_*_TYPELESS`), which a render target view
+/// cannot be made in.
+fn typeless(format: u32) -> bool {
+    matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
+}
+
+/// Records the call's barriers with the entries [`zeroes`] picked sent to
+/// RENDER_TARGET, clears what those name to zero, and takes them on to the
+/// layout the title named.
+fn zero_textures(list: &HostList, read: &Read) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CLEARED: AtomicU64 = AtomicU64::new(0);
+    let mut first = read.textures.clone();
+    let mut then = Vec::with_capacity(read.zeroed.len());
+    for &i in &read.zeroed {
+        let t = read.textures[i];
+        first[i].layout[1] = LAYOUT_RENDER_TARGET;
+        first[i].access[1] = ACCESS_RENDER_TARGET;
+        first[i].sync[1] = SYNC_RENDER_TARGET;
+        then.push(Texture {
+            sync: [SYNC_RENDER_TARGET, t.sync[1]],
+            access: [ACCESS_RENDER_TARGET, t.access[1]],
+            layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
+            resource: t.resource,
+            sub: t.sub,
+            flags: 0,
+        });
+    }
+    record(&list.list7, &read.kept, &first);
+    for &i in &read.zeroed {
+        let t = &read.textures[i];
+        // SAFETY: the texture is borrowed from `read.copies`, live for the call.
+        let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+        clear_range(&list.list7, texture, t.sub);
+    }
+    record(&list.list7, &[], &then);
+    if CLEARED.fetch_add(read.zeroed.len() as u64, Relaxed) == 0 {
+        tracing::info!(
+            "alias pool: a render target the title takes to a read layout with discard is cleared to zero, as the console's \
+             discard leaves it (said once)"
+        );
+    }
+}
+
+/// Clears subresource range `sub` (a [`Texture::sub`]) of render target
+/// `texture`, in RENDER_TARGET, to zero.
+fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6]) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    // A view a clear: each subresource of the range its own slot of a heap of
+    // this thread's, grown to the most a call has needed. (A clear's view is
+    // read when the clear is recorded, as for every non-shader-visible view, so
+    // the slots are free again once the call returns.)
+    thread_local! {
+        static VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> = const { std::cell::RefCell::new(None) };
+    }
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    let mips = u32::from(desc.MipLevels).max(1);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
+    let count = mip_range.len() as u32 * slice_range.len() as u32;
+    if count == 0 {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        if views.as_ref().is_none_or(|(_, capacity)| *capacity < count) {
+            let capacity = count.max(16);
+            // SAFETY: a plain creation on our device.
+            let made = unsafe {
+                host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: capacity,
+                    ..Default::default()
+                })
+            };
+            let Ok(made) = made else { return };
+            *views = Some((made, capacity));
+        }
+        let Some((heap, _)) = views.as_ref() else { return };
+        // SAFETY: plain queries of a live heap and device.
+        let (start, step) = unsafe {
+            (heap.GetCPUDescriptorHandleForHeapStart(), host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV))
+        };
+        let mut slot = 0usize;
+        for mip in mip_range {
+            for slice in slice_range.clone() {
+                let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * step as usize };
+                slot += 1;
+                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
+                match desc.Dimension {
+                    D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+                        view.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
+                    }
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D if desc.DepthOrArraySize > 1 => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                        view.Anonymous.Texture2DArray =
+                            D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: 0 };
+                    }
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                        view.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
+                    }
+                    _ => return,
+                }
+                // SAFETY: a slot of our heap no other clear of this call
+                // uses, a live resource and a view of a subresource it has.
+                unsafe {
+                    host.device.CreateRenderTargetView(texture, Some(&view), handle);
+                    list.ClearRenderTargetView(handle, &[0.0; 4], None);
+                }
+            }
+        }
+    });
+}
+
+/// The mips and slices [`clear_range`] clears for a barrier's subresource
+/// range `sub` of a texture of `mips` levels and `slices` slices: all, one
+/// subresource by index (`sub[1] == 0`), or a range of each, cut to the
+/// texture's.
+fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
+    if sub[0] == ALL_SUBRESOURCES {
+        (0..mips, 0..slices)
+    } else if sub[1] == 0 {
+        let (mip, slice) = (sub[0] % mips, (sub[0] / mips) % slices);
+        (mip..mip + 1, slice..slice + 1)
+    } else {
+        (sub[0]..(sub[0] + sub[1]).min(mips), sub[2]..(sub[2] + sub[3].max(1)).min(slices))
+    }
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -1623,6 +1809,46 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The clears of a barrier's range: each named subresource once (each
+    /// takes its own view slot in [`clear_range`], in this order), for all, one
+    /// by index, and a range of mips and slices of an array.
+    #[test]
+    fn each_subresource_of_a_range_is_cleared_once() {
+        let pairs = |(m, s): (std::ops::Range<u32>, std::ops::Range<u32>)| {
+            m.flat_map(move |mip| s.clone().map(move |slice| (mip, slice))).collect::<Vec<_>>()
+        };
+        let all = pairs(clear_ranges(4, 3, [ALL_SUBRESOURCES, 0, 0, 0, 0, 0]));
+        assert_eq!(all.len(), 12);
+        let mut unique = all.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 12, "a subresource cleared twice: {all:?}");
+        // Subresource 5 of 4 mips: mip 1 of slice 1.
+        assert_eq!(pairs(clear_ranges(4, 3, [5, 0, 0, 0, 0, 0])), [(1, 1)]);
+        // Mips 1-2 of slices 0-2, and a range cut to the texture's.
+        assert_eq!(pairs(clear_ranges(4, 3, [1, 2, 0, 3, 0, 0])), [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]);
+        assert_eq!(pairs(clear_ranges(4, 3, [3, 5, 2, 9, 0, 0])), [(3, 2)]);
+    }
+
+    /// Only an entry that discards a texture straight
+    /// into a layout it is read in is cleared; one into a layout it is then
+    /// written in, or with no discard, or out of a defined layout is not.
+    #[test]
+    fn only_a_discard_into_a_read_layout_is_cleared() {
+        let u = LAYOUT_UNDEFINED;
+        assert!(discarded_into_read([u, LAYOUT_SHADER_RESOURCE], 1));
+        assert!(discarded_into_read([u, LAYOUT_COPY_SOURCE], 1));
+        assert!(discarded_into_read([u, LAYOUT_DIRECT_GENERIC_READ], 1));
+        assert!(!discarded_into_read([u, LAYOUT_SHADER_RESOURCE], 0));
+        for written in [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COPY_DEST] {
+            assert!(!discarded_into_read([u, written], 1));
+        }
+        assert!(!discarded_into_read([LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE], 1));
+        assert!(!discarded_into_read([LAYOUT_SHADER_RESOURCE, u], 1));
+        // The host's own constants for the clear's barriers (D3D12's).
+        assert_eq!((SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET), (0x40, 0x8));
+    }
 
     #[test]
     fn sync_none_is_kept_only_with_no_access() {
