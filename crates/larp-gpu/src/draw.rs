@@ -7228,13 +7228,65 @@ impl State {
             // The isolated radar surface observed in the retail Series X capture.
             Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
         })().unwrap_or(false);
+        let stencil = pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f");
         let radar_group = self.hud_radar_group != 0;
         if minimap {
             // The adjacent clock and mouse glyph are submitted after the
             // radar texture, until the next stencil group starts.
             self.hud_radar_group = 2;
         }
-        crate::hud_layout::viewport(*viewport, minimap || radar_group)
+        // The radar's stencil quad and texture move; another draw of their
+        // group only when its own transform puts it in the radar's region
+        // (the crosshair, drawn in the group too, stays centred). Local
+        // change, from larp-dilih 1.3.
+        let moves = minimap
+            || (radar_group
+                && (stencil
+                    || crate::hud_layout::old_group()
+                    || crate::hud_layout::moves_with_radar(self.hud_placement(pipeline).map(|(p, _)| p))));
+        crate::hud_layout::viewport(*viewport, moves)
+    }
+
+    /// The 2D transform at the start of a HUD draw's vertex constants
+    /// (`crate::hud_layout::Placement`), and where it was found: the vertex
+    /// stage's first constant buffer read through a table or as a root
+    /// view, else the first table's first view (where the radar's stencil
+    /// quad has it).
+    fn hud_placement(&self, pipeline: &HostPipeline) -> Option<(crate::hud_layout::Placement, &'static str)> {
+        let roots = self.roots_ref(false);
+        let read = |address: u64| {
+            let mut bytes = [0u8; 32];
+            crate::host::read_into(address as *const u8, &mut bytes)
+                .then(|| crate::hud_layout::Placement::from_bytes(&bytes))
+        };
+        let constant = |handle: u64| match crate::descriptor::view(handle)? {
+            View::Constant(address, size) if size >= 32 && address != 0 => Some(address),
+            _ => None,
+        };
+        if let Some(vertex) = pipeline.stages.first().filter(|_| !pipeline.compute) {
+            let table = vertex
+                .plan
+                .table_used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Cbv)
+                .min_by_key(|u| u.lower_bound)
+                .and_then(|u| match roots.get(usize::from(u.slot))? {
+                    &Root::Table(table) => constant(table + u64::from(u.table_offset_dwords) * 4),
+                    _ => None,
+                });
+            if let Some(placement) = table.and_then(read) {
+                return Some((placement, "vertex-table-cbv"));
+            }
+            let root = vertex.root_cbvs.iter().find_map(|&(slot, _)| match roots.get(usize::from(slot))? {
+                &Root::View(address, _) if address != 0 => Some(address),
+                _ => None,
+            });
+            if let Some(placement) = root.and_then(read) {
+                return Some((placement, "vertex-root-cbv"));
+            }
+        }
+        let Root::Table(table) = roots.first()? else { return None };
+        Some((read(constant(*table)?)?, "first-table"))
     }
 
     /// Whether this draw is one of the title's cinematic letterbox strips
