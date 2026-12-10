@@ -837,8 +837,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     }
 }
 
-/// Changes keyboard driving from either menu style. The hook reads this
-/// preference at title startup, so the row is marked as restart-required.
+/// Changes keyboard driving from either menu style. It applies at once.
 pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     apply_control_edit(s, ControlRow::KeyboardDriving, usize::from(on));
 }
@@ -1115,11 +1114,8 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
         ControlRow::KeyboardDriving => (
             larp_core::i18n::text("controls.keyboard_driving.label"),
             larp_core::i18n::text(if mouse::keyboard_driving_wanted() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
-            if mouse::keyboard_driving_wanted() == crate::vehicle::keyboard_driving() {
-                "now"
-            } else {
-                "restart"
-            },
+            // (Never "restart": it applies at once, or this build of the title does not have it.)
+            "now",
             larp_core::i18n::text("controls.about.keyboard_driving"),
         ),
         ControlRow::Bind(i) => {
@@ -1268,7 +1264,7 @@ fn show_controls(s: &State) {
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
-fn show(s: &State) {
+fn show(s: &mut State) {
     if s.menu.review.is_some() {
         super::recommend::show(s);
         return;
@@ -1583,6 +1579,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _held = super::super::test_globals();
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();

@@ -58,6 +58,19 @@ pub fn set_cap(fps: f64) {
     let us = cap_us(fps);
     if CAP_US.swap(us, Ordering::Relaxed) != us {
         tracing::info!(fps, us, "frame interval: the frame-rate cap keeps frames at least this far apart");
+        // A cap changed while the title runs (F10) paces at once, not at the
+        // title's next interval (as v1.3.1-rc.4 #3563 / #3556 do).
+        let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+        if let Some(c) = clock().as_mut()
+            && c.interval != UNPACED
+        {
+            let interval = paced(c.gameplay_interval);
+            if interval != c.interval {
+                c.first = first;
+                c.start = Instant::now();
+                c.interval = interval;
+            }
+        }
     }
 }
 
@@ -282,6 +295,21 @@ mod tests {
 
     const ASKED_60: Duration = SIXTIETH;
     const ASKED_30: Duration = Duration::from_micros(33_333);
+
+    #[test]
+    fn a_cap_changed_while_the_title_runs_paces_at_once() {
+        let saved_cap = CAP_US.load(Ordering::Relaxed);
+        let saved = clock().take();
+        *clock() = Some(Clock { gameplay_interval: ASKED_60, start: Instant::now(), interval: ASKED_60, first: 0 });
+        set_cap(40.0);
+        let now = clock().as_ref().map(|c| c.interval);
+        set_cap(0.0);
+        let after = clock().as_ref().map(|c| c.interval);
+        *clock() = saved;
+        CAP_US.store(saved_cap, Ordering::Relaxed);
+        assert_eq!(now, Some(Duration::from_micros(25_000)));
+        assert_eq!(after, Some(ASKED_60));
+    }
 
     #[test]
     fn a_cap_of_40_paces_frames_25_ms_apart_when_the_title_asks_for_60() {

@@ -221,7 +221,7 @@ pub fn size_of(v: f64) -> (u32, u32) {
 /// Whether output `res` is a native ultrawide mode: the title's own display mode is set to it, and the
 /// ultrawide HUD, HUD placement and HUD scale act on it.
 pub const fn is_native_ultrawide(res: (u32, u32)) -> bool {
-    matches!(res, (3440, 1440) | (5120, 1440))
+    matches!(res, (3440, 1440) | (3840, 1200) | (5120, 1440))
 }
 
 /// When a changed value reaches the game.
@@ -423,6 +423,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
             c("3440x1440", size(3440, 1440)),
+            c("3840x1200", size(3840, 1200)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
