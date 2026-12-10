@@ -60,6 +60,8 @@ pub mod fsr;
 mod gbuffer;
 mod rrdecode;
 mod fsrfg;
+// Local change, from larp-dilih 1.3: the title's reactive mask for DLSS (`LARP_WATER_MASK`).
+mod watermask;
 mod mvfg;
 pub mod capture;
 pub mod console;

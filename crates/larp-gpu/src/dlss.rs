@@ -1782,6 +1782,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    // The title's reactive and transparency masks: FSR is handed them as named, DLSS the reactive one
+    // (`LARP_WATER_MASK`; local change, from larp-dilih 1.3).
+    let masks = crate::watermask::title_masks(desc);
+    crate::watermask::note(if ctx.fsr.is_some() { "FSR" } else { "DLSS" }, &masks);
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
@@ -1907,6 +1911,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         });
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
+        // (`LARP_WATER_MASK`) The title's reactive mask, moved for the read where it is not readable.
+        let bias = crate::watermask::bias(list, &masks);
+        if let Some(b) = &bias {
+            b.before(list);
+        }
         let (result, reset) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
@@ -1937,6 +1946,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if crate::watermask::on() {
+                // Null where the title named none this frame (the map keeps what it was given).
+                map.set_resource(crate::watermask::BIAS_MASK, bias.as_ref().map_or(std::ptr::null_mut(), |b| b.raw));
+            }
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -1953,6 +1966,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
+        if let Some(b) = &bias {
+            b.after(list);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
