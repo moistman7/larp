@@ -145,7 +145,7 @@ pub fn shutdown() {
 }
 
 #[cfg(windows)]
-fn install_console_ctrl_handler() {
+pub(crate) fn install_console_ctrl_handler() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -158,6 +158,11 @@ fn install_console_ctrl_handler() {
         // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
         if ctrl_type <= 2 {
             shutdown();
+        }
+        // CTRL_C, BREAK, CLOSE, LOGOFF (5), SHUTDOWN (6): the process ends from here, within
+        // the few seconds Windows gives; the last save is written first.
+        if ctrl_type <= 2 || ctrl_type == 5 || ctrl_type == 6 {
+            super::xgamesave::written_within(std::time::Duration::from_secs(4), "console closed");
         }
         0 // FALSE: continue to default handler after pads are released.
     }

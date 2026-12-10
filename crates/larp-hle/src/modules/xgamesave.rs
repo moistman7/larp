@@ -135,6 +135,31 @@ pub fn written() {
     wait_before(next);
 }
 
+/// As [`written`], waiting at most `budget`: for an end the process cannot
+/// hold up for long (a closed console window, which Windows gives about five
+/// seconds, or a failed host GPU). Returns whether every update handed in so
+/// far is written; says so in the log either way when any was pending (local
+/// change, after thanos-larp 5.6's save flush, GPL-3.0).
+pub fn written_within(budget: std::time::Duration, why: &str) -> bool {
+    let started = std::time::Instant::now();
+    let mut t = turns();
+    let next = t.next;
+    let pending = t.waiting.iter().filter(|&&n| n < next).count();
+    if pending == 0 {
+        return true;
+    }
+    tracing::info!(pending, why, "game save: writing pending saves before the process ends");
+    while t.waiting.first().is_some_and(|&first| first < next) {
+        let Some(rest) = budget.checked_sub(started.elapsed()).filter(|r| !r.is_zero()) else {
+            tracing::warn!(why, "game save: saves still being written when the process ends");
+            return false;
+        };
+        t = TURN_ENDED.wait_timeout(t, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    tracing::info!(ms = started.elapsed().as_millis() as u64, why, "game save: pending saves are on disk");
+    true
+}
+
 /// [`saves_lock`], once the updates handed in so far are written: what reads
 /// the saves after an update sees it, as when updates were written at the
 /// call.
@@ -1257,7 +1282,15 @@ fn write(update: &Update) -> HRESULT {
 /// 2.1 s at two autosaves; the idea is theirs, GPL-3.0).
 fn async_saves() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_ASYNC_SAVES").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_ASYNC_SAVES").map_or(true, |v| v.trim() != "0");
+        // Closing the console window writes pending saves first (`written_within`).
+        #[cfg(windows)]
+        if on {
+            super::gameinput::install_console_ctrl_handler();
+        }
+        on
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1325,6 +1358,7 @@ mod tests {
         written();
         let seen = order.lock().unwrap().clone();
         assert_eq!(seen.len(), 4, "written() came back before every update was done");
+        assert!(written_within(Duration::from_millis(1), "test"), "nothing is pending once written");
         assert!(seen.is_sorted());
         for t in threads {
             t.join().unwrap();
