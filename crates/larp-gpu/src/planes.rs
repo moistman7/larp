@@ -71,6 +71,8 @@ cbuffer Params : register(b0) {
     float2 mv_scale;
     float2 mv_size;
     float mv_back;
+    // Local merge of #2668: kept last, after the HDR constants.
+    float bar_u_scale;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -208,7 +210,29 @@ float4 apply_color(float4 col, float2 uv) {
     return col;
 }
 float4 texel(Corner c) : SV_Target {
-    return apply_color(plane.Sample(stretch, c.uv), c.uv);
+    // bar_u_scale != 0 (#2668): a 16:9 interface plane over a native output of
+    // another aspect, drawn over the whole width. The plane's 16:9 area is
+    // the middle: on a taller output (16:10) its sides are cropped; on a
+    // wider one (21:9, 32:9), past it only the rows that are opaque black at
+    // both of the plane's edges (a cinematic's bars) go on, so the bars span
+    // the output (issue #1266). A row black at one edge only is left out, so
+    // a dark texel at one edge cannot paint a line across that side.
+    float2 uv = c.uv;
+    if (bar_u_scale != 0.0) {
+        uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
+    }
+    float4 col = plane.Sample(stretch, saturate(uv));
+    if (uv.x < 0.0 || uv.x > 1.0) {
+        float4 l = plane.SampleLevel(stretch, float2(0.0, uv.y), 0);
+        float4 r = plane.SampleLevel(stretch, float2(1.0, uv.y), 0);
+        float a = min(l.a, r.a);
+        float m = max(max(l.r, max(l.g, l.b)), max(r.r, max(r.g, r.b)));
+        if (a < 0.90 || m > 0.03) {
+            discard;
+        }
+        col = float4(0.0, 0.0, 0.0, a);
+    }
+    return apply_color(col, saturate(uv));
 }
 "#;
 
@@ -281,7 +305,7 @@ const VIEWS: u32 = 192;
 /// The views of one draw.
 const EACH: u32 = 3;
 /// The draw's 32-bit root constants (`cbuffer Params`).
-const CONSTANTS: usize = 11;
+const CONSTANTS: usize = 12;
 
 /// Local change (HDR from an SDR base): whether the window's back buffer is
 /// an HDR10 one of ours ([`set_hdr`]).
@@ -573,6 +597,13 @@ impl Pass {
             let look = hdr_look();
             let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
             let paper_white = if lifted { look.paper } else { crate::hdr::paper_white() };
+            // #2668: the interface's u over the whole native output, in place
+            // of the narrowed 16:9 viewport this build drew it into.
+            let mut bar_u_scale = 0.0f32;
+            if legacy && maps_interface(blend, crate::hud_layout::active(), larp_core::NATIVE_OUTPUT.get().copied(), size) {
+                let source = plane.GetDesc();
+                bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
+            }
             let flags: u32 = match (lifted, native, blend) {
                 (true, _, false) => 4,
                 (true, _, true) => 8,
@@ -592,10 +623,11 @@ impl Pass {
                 moved.as_ref().map_or(0.0, |m| m.size[0] as f32).to_bits(),
                 moved.as_ref().map_or(0.0, |m| m.size[1] as f32).to_bits(),
                 moved.as_ref().map_or(0.0, |m| m.back.clamp(0.0, 1.0)).to_bits(),
+                bar_u_scale.to_bits(),
             ];
             list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
             let window_viewport = aspect_viewport(size);
-            let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+            let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
                 Width: size[0] as f32,
@@ -603,15 +635,6 @@ impl Pass {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             });
-            if blend && legacy && !crate::hud_layout::active()
-                && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
-                let source = plane.GetDesc();
-                if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                    let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                    vp.TopLeftX += (vp.Width - width) * 0.5;
-                    vp.Width = width;
-                }
-            }
             if !blend && window_viewport.is_some() {
                 list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
             }
@@ -749,6 +772,31 @@ pub(crate) fn can_copy_scene(scene: [u32; 2], output: [u32; 2], ui: Frame) -> bo
         && !hdr()
         && aspect_viewport(output).is_none()
         && Layout::for_plane((u64::from(scene[0]), scene[1]), output, false, ui).is_none()
+}
+
+/// For a 16:9 interface plane (`plane`, its size) blended over a native
+/// output of `size`: the output's width over the width of its 16:9 area,
+/// the factor the pass's shader maps the plane's u with when it draws over
+/// the whole width. Above 1 (21:9, 32:9) the interface stays in the middle
+/// and only its opaque black rows, a cinematic's bars, go on to the sides
+/// (issue #1266); below 1 (16:10) the plane's sides are cropped, as the
+/// widened viewport this replaces did. 0 (the plane over the whole target)
+/// for a 16:9 output, a plane that is not 16:9, or an empty size.
+fn interface_u_scale(size: [u32; 2], plane: [u64; 2]) -> f32 {
+    if size[0] == 0 || size[1] == 0 || plane[1] == 0 || plane[0] * 9 != plane[1] * 16 {
+        return 0.0;
+    }
+    if u64::from(size[0]) * 9 == u64::from(size[1]) * 16 {
+        return 0.0;
+    }
+    size[0] as f32 / (size[1] as f32 * 16.0 / 9.0)
+}
+
+/// Whether the interface plane is mapped with [`interface_u_scale`]: a
+/// blended (interface) plane, no HUD layout of the user's, and the back
+/// buffer at the native output size larp chose (`LARP_RESOLUTION`).
+fn maps_interface(blend: bool, hud_layout: bool, native: Option<(u32, u32)>, size: [u32; 2]) -> bool {
+    blend && !hud_layout && native == Some((size[0], size[1]))
 }
 
 pub(crate) fn record(
@@ -1012,6 +1060,35 @@ mod tests {
         assert!(can_copy_scene(output, output, ui));
         ui.state = HudState::Gameplay;
         assert!(can_copy_scene(output, output, ui));
+    }
+
+    #[test]
+    fn interface_u_scale_widens_only_past_16_9() {
+        // 32:9 and 21:9 native outputs: the 16:9 plane is the middle part.
+        assert_eq!(interface_u_scale([5120, 1440], [3840, 2160]), 2.0);
+        assert!((interface_u_scale([3440, 1440], [3840, 2160]) - 3440.0 / 2560.0).abs() < 1e-6);
+        // 16:9 outputs keep the plane over the whole target.
+        assert_eq!(interface_u_scale([3840, 2160], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([2560, 1440], [3840, 2160]), 0.0);
+        // A 16:10 output crops the plane's sides, as the widened viewport did.
+        assert!((interface_u_scale([1920, 1200], [3840, 2160]) - 0.9).abs() < 1e-6);
+        assert!((interface_u_scale([2560, 1600], [3840, 2160]) - 0.9).abs() < 1e-6);
+        // A plane that is not 16:9, or an empty size, is left alone.
+        assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
+        assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);
+        assert_eq!(interface_u_scale([0, 0], [3840, 2160]), 0.0);
+    }
+
+    #[test]
+    fn maps_interface_only_for_the_blended_plane_at_the_native_output() {
+        let native = Some((5120, 1440));
+        assert!(maps_interface(true, false, native, [5120, 1440]));
+        // the scene plane, a HUD layout of the user's, no native output, or
+        // a back buffer of another size (a resize in flight) is left alone
+        assert!(!maps_interface(false, false, native, [5120, 1440]));
+        assert!(!maps_interface(true, true, native, [5120, 1440]));
+        assert!(!maps_interface(true, false, None, [5120, 1440]));
+        assert!(!maps_interface(true, false, native, [3440, 1440]));
     }
 
     #[test]
