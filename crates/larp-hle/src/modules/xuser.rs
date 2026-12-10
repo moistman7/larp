@@ -219,63 +219,19 @@ extern "system" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
-    method: *const c_char,
+    _method: *const c_char,
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    body_size: usize,
-    body: *const c_void,
+    _body_size: usize,
+    _body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let url = text(url).unwrap_or_default();
-    // Local: every request the title's Xbox Live code wants to make, said at
-    // info so a release build's play.log shows it (achievement unlocks or
-    // in-game events go this way). The token is still refused.
-    let bytes: &[u8] = if body.is_null() || body_size == 0 {
-        &[]
-    } else {
-        // SAFETY: the caller's body, `body_size` bytes.
-        unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) }
-    };
-    // The title's own achievement progress, kept for trackers.
-    crate::achievements::reported(&url, &String::from_utf8_lossy(bytes));
-    let body = request_body_text(bytes);
-    if TOKEN_REQUESTS_SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < TOKEN_REQUESTS_SAY_AT_MOST {
-        tracing::info!(
-            method = text(method).unwrap_or_default(),
-            url,
-            body_size,
-            body,
-            "token and signature: offline, refused"
-        );
-    }
+    tracing::debug!(
+        url = text(url).unwrap_or_default(),
+        "token and signature: offline"
+    );
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
-}
-
-/// How many token requests [`token_async`] says in one run.
-const TOKEN_REQUESTS_SAY_AT_MOST: u32 = 5000;
-static TOKEN_REQUESTS_SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// A request body as log text: UTF-8 (lossy) on one line, at most 4 KiB.
-fn request_body_text(bytes: &[u8]) -> String {
-    const MOST: usize = 4096;
-    let cut = &bytes[..bytes.len().min(MOST)];
-    let mut s: String = String::from_utf8_lossy(cut).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    if bytes.len() > MOST {
-        s.push_str(" ...");
-    }
-    s
-}
-
-#[cfg(test)]
-mod token_log_tests {
-    #[test]
-    fn a_request_body_is_one_line_and_bounded() {
-        assert_eq!(super::request_body_text(b"{\"a\":1}\r\n"), "{\"a\":1}  ");
-        let long = vec![b'x'; 5000];
-        let s = super::request_body_text(&long);
-        assert!(s.ends_with(" ...") && s.len() == 4096 + 4);
-    }
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
     xasync::XAsyncGetResultSize(block, out)
