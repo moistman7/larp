@@ -153,6 +153,13 @@ fn count(message: &str, key: &str) -> Option<u64> {
     })
 }
 
+/// Whether a word of `text` holds an `@` (an address such as `name@host`).
+/// A lone `@` is not one: Intel brand strings say `CPU @ 2.20GHz`.
+fn has_address(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|word| word != "@" && word.contains('@'))
+}
+
 const SYSTEM_FIELDS: [(&str, &str); 6] = [
     ("larp           ", "Build"),
     ("os             ", "Runtime"),
@@ -222,7 +229,8 @@ fn summarize(log: &str) -> Result<String> {
             for ((prefix, _), value) in SYSTEM_FIELDS.into_iter().zip(&mut system) {
                 if let Some(text) = line.strip_prefix(prefix).map(str::trim) {
                     if !text.is_empty()
-                        && !text.contains(['/', '\\', '@'])
+                        && !text.contains(['/', '\\'])
+                        && !has_address(text)
                         && !text.chars().any(char::is_control)
                     {
                         value.get_or_insert_with(|| text.to_owned());
@@ -490,6 +498,21 @@ mod tests {
         let partial = summarize(&no_render).unwrap();
         assert!(partial.contains("first 3D activity not determined"));
         assert!(!partial.contains("First 3D sample"));
+    }
+
+    #[test]
+    fn keeps_an_intel_brand_string_and_drops_an_address() {
+        let header = concat!(
+            "cpu            Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz, 12 logical processors\n",
+            "gpu            name@example.com\n",
+        );
+        let report = summarize(&format!("{header}{LOG}")).unwrap();
+        assert!(
+            report.contains(
+                "CPU      Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz, 12 logical processors"
+            )
+        );
+        assert!(!report.contains("example.com"));
     }
 
     #[test]

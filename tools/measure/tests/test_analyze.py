@@ -320,6 +320,23 @@ class AnalyzeTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("crash", report["flags"])
 
+    def test_larp_ending_the_process_itself_is_crash(self):
+        # The process ends with no title exit line: a host GPU failure's TerminateProcess, and the `abort` of a
+        # trapped unimplemented import or a lost hook return address. Their stderr lines are all the log keeps.
+        for line in (
+            "larp: host GPU failure: no thread to land submissions sent ahead: Access is denied. (os error 5)\n",
+            "larp: unimplemented import xapi.dll!XFoo called\n",
+            (
+                "larp: the map mouse hook returned on thread title-7 with no call of it pending "
+                "(its return address is lost); ending\n"
+            ),
+        ):
+            with self.subTest(line=line):
+                log = support.GOOD_LOG.replace("2026-12-06T12:05:00Z INFO title exited with 0\n", line)
+                code, report, _, _ = self.run_case(log_text=log)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+
     def test_unhandled_exception_is_crash(self):
         log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR larp: unhandled exception 0xe06d7363\n"
         code, report, _, _ = self.run_case(log_text=log)
