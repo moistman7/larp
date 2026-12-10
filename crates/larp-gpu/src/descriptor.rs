@@ -1524,6 +1524,29 @@ pub(crate) fn named(handle: u64) -> Named {
     view_at(i, generation).map_or(Named::Ended, Named::View)
 }
 
+/// A view a table of a pipeline's stage names (`crate::draw`'s `record_views`): for
+/// `crate::passrec` and `crate::rrspec`.
+pub(crate) struct TableView {
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) stage: &'static str,
+    pub(crate) slot: u8,
+    pub(crate) entry: u32,
+    pub(crate) view: View,
+}
+
+/// The texture a view shows: the title's resource and whether it is
+/// unordered access.
+pub(crate) fn texture_of(view: &View) -> Option<(usize, bool)> {
+    let placed = crate::descriptor::host::placed_texture(view);
+    let view = placed.as_ref().unwrap_or(view);
+    let texture = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_none();
+    match view {
+        View::Shader(r, _) if texture(r) => Some((*r, false)),
+        View::Unordered(r, _, _) if texture(r) => Some((*r, true)),
+        _ => None,
+    }
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {

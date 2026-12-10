@@ -4777,6 +4777,9 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        if let Some(trace) = crate::rrspec::trace_of(p) {
+            crate::rrspec::traced(trace, &self.record_views(p, true));
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -4836,8 +4839,7 @@ impl State {
     /// picks by a root constant (a range of several views is named by its
     /// first; a view the program reaches by a heap index it computes is not
     /// here).
-    #[cfg(feature = "diagnostics")]
-    fn record_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::passrec::Named> {
+    fn record_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::descriptor::TableView> {
         let roots = self.roots_ref(compute);
         let mut out = Vec::new();
         for stage in &p.stages {
@@ -4860,7 +4862,7 @@ impl State {
                 entries.dedup();
                 for k in entries.into_iter().filter(|&k| k < LIST_MOST) {
                     if let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) {
-                        out.push(crate::passrec::Named { stage: stage.shader.stage, slot: table_plan.slot, entry: k, view });
+                        out.push(crate::descriptor::TableView { stage: stage.shader.stage, slot: table_plan.slot, entry: k, view });
                     }
                 }
             }
@@ -8319,6 +8321,11 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH
+            && let Some(trace) = crate::rrspec::trace_of(p)
+        {
+            crate::rrspec::traced(trace, &self.record_views(p, true));
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

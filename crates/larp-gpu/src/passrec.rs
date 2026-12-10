@@ -564,12 +564,7 @@ fn drop_frame(a: &mut Alloc, record_frame: u64) {
 
 /// A view a table of the bound pipeline names: the stage, root parameter,
 /// entry and the title's record.
-pub(crate) struct Named {
-    pub(crate) stage: &'static str,
-    pub(crate) slot: u8,
-    pub(crate) entry: u32,
-    pub(crate) view: View,
-}
+pub(crate) type Named = crate::descriptor::TableView;
 
 /// What [`after`] copies of an execution [`before`] took.
 pub(crate) struct Token {

@@ -59,6 +59,8 @@ pub mod ffx;
 pub mod fsr;
 mod gbuffer;
 mod rrdecode;
+// Local change, from larp-dilih 1.3: the reflections' hit distance for ray reconstruction.
+mod rrspec;
 mod fsrfg;
 // Local change, from larp-dilih 1.3: the title's reactive mask for DLSS (`LARP_WATER_MASK`).
 mod watermask;

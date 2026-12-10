@@ -1901,6 +1901,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             },
             None => None,
         };
+        // (`LARP_RR_SPECULAR`) The reflections' hit distance, made on this list too; none: as without it.
+        let hit = match &rr_inputs {
+            Some((guides, _)) if crate::rrspec::on() => crate::rrspec::record(list, guides.size, render),
+            _ => None,
+        };
         // Where a sharpening pass runs, DLSS writes a texture of ours and the
         // pass the output (`crate::sharpen`, no copy).
         let sharpen = crate::sharpen::prepare_dlss_target(out, ctx.flags & FFX_HDR != 0);
@@ -1934,6 +1939,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular.as_raw());
                 // Normals with roughness in their alpha (made packed).
                 map.set_resource(c"GBuffer.Normals", outputs.normal_roughness.as_raw());
+                // Null where none was made this frame.
+                if crate::rrspec::on() {
+                    let hit = hit.as_ref().map_or(std::ptr::null_mut(), |h| h.texture.as_raw());
+                    map.set_resource(c"DLSSD.SpecularHitDistance", hit);
+                }
                 let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
                 *kept = *camera;
                 // The feature's own copy: it lives as long as the map.
