@@ -3869,10 +3869,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    tests::MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     #[cfg(windows)]
