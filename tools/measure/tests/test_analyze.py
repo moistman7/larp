@@ -335,6 +335,22 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("crash", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -1073741819)
 
+    def test_every_fatal_exception_exit_code_is_crash(self):
+        # The exceptions larp-loader's crash handler treats as fatal (crash.rs `FATAL`) end the process with
+        # their NTSTATUS. A stack overflow often leaves no "unhandled exception" line (the handler has no stack
+        # left to run on), so the exit code is the only sign of the crash.
+        for status in (0xC0000005, 0xC000001D, 0xC0000096, 0xC0000094, 0xC00000FD, 0x80000003):
+            signed = status - 2**32
+            with self.subTest(status=hex(status)):
+                code, report, _, _ = self.run_case(summary=support.make_summary(title_exit_code=signed))
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+                line = f"2026-12-06T12:00:30.000000Z  INFO larp_hle::modules::kernel: title: terminates the process code={status} from=title+0x1234\n"
+                code, report, _, _ = self.run_case(log_text=support.GOOD_LOG.replace("title exited with 0\n", "") + line)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+                self.assertEqual(report["capture"]["title_exit_code"], signed)
+
     def test_device_hung_exit_code_is_device_removal(self):
         # 0x887A0006 DXGI_ERROR_DEVICE_HUNG, the code docs/troubleshooting-and-crashes.md lists for a hang.
         summary = support.make_summary(title_exit_code=-2005270522)

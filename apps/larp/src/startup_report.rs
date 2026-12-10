@@ -232,7 +232,14 @@ fn summarize(log: &str) -> Result<String> {
             }
             if let Some(code) = line
                 .strip_prefix("title exited with ")
-                .and_then(|code| code.trim().parse::<i32>().ok())
+                .map(str::trim)
+                // `run` prints the `u32` code; older logs may hold it signed.
+                .and_then(|code| {
+                    code.parse::<u32>()
+                        .map(|code| code as i32)
+                        .or_else(|_| code.parse::<i32>())
+                        .ok()
+                })
             {
                 exit = Some(code);
             }
@@ -416,6 +423,24 @@ mod tests {
                 .unwrap()
                 .contains("Title render phases ready")
         );
+    }
+
+    #[test]
+    fn reads_the_unsigned_exit_code_run_prints() {
+        // `run` prints the title's `u32` exit code, so crash and DXGI codes
+        // are above `i32::MAX` in the log.
+        for (printed, shown) in [
+            ("2289696773", "-2005270523"),
+            ("3221225477", "-1073741819"),
+            ("0", "0"),
+            ("-2005270523", "-2005270523"),
+        ] {
+            let report = summarize(&format!("{LOG}title exited with {printed}\n")).unwrap();
+            assert!(
+                report.contains(&format!("Title exit code: {shown}.")),
+                "{printed}: {report}"
+            );
+        }
     }
 
     #[test]
