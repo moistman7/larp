@@ -17744,6 +17744,26 @@ impl Host {
                     (false, false) => crate::slfg::Scene::Readable,
                 };
                 crate::slfg::draw_hudless(self, list, [width, height], out, texture, format, scene, copy);
+                // Local change: the interface alone, drawn by the same
+                // planes pass into a texture of its own, for DLSS-G to lay
+                // over the generated frames (`crate::slfg::draw_ui`).
+                crate::slfg::draw_ui(self, list, [width, height], overlay_shown, |target, ui_format| {
+                    let mut any = false;
+                    for plane in &over {
+                        if ui.canvas.is_some()
+                            && let Some(markers) = crate::world_marker::layer(&plane.0.texture)
+                        {
+                            let draw = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                            let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                            list.ResourceBarrier(&[transition(&markers, draw, read)]);
+                            crate::planes::record_markers(self, list, target, [width, height], ui_format, &markers, plane.1);
+                            list.ResourceBarrier(&[transition(&markers, read, draw)]);
+                            // Kept for this list by the picture's own draw above.
+                        }
+                        any |= crate::planes::record(self, list, target, [width, height], ui_format, &plane.0.texture, plane.1, true, ui);
+                    }
+                    any
+                });
             }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
