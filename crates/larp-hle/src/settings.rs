@@ -1219,6 +1219,7 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    let mut own = Vec::new();
     for o in &mut s.opts {
         if o.def.key == "lod_scale" {
             lod_want(o.written());
@@ -1229,6 +1230,9 @@ pub unsafe fn applying(block: *mut u8) {
         };
         // The title's own value: what it held at its first apply (later blocks hold ours).
         let retail = o.title.unwrap_or(was);
+        if first {
+            own.push((o.def.key, o.number(was)));
+        }
         if first && o.def.key == "rt_local_shadows" {
             let boot = floor(o.def.key, o.written(), Some(was)).unwrap_or(was);
             RT_LOCAL_BOOT.store(if boot <= 0.0 { 1 } else { 2 }, Ordering::Relaxed);
@@ -1276,7 +1280,18 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+        println!("{}", title_values_line(&own));
     }
+}
+
+/// The line of the title's own value of every option at its first apply,
+/// `key=value` in the options' order, for a launcher to show as "the
+/// game's value". The separator is `", "`; a choice word may hold spaces
+/// ("ultra performance") but none holds the separator, so a reader splits
+/// on it.
+fn title_values_line(pairs: &[(&str, String)]) -> String {
+    let list: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("settings       the title's own values: {}", list.join(", "))
 }
 
 /// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -1494,6 +1509,22 @@ mod tests {
         assert_eq!(said.load(Ordering::Relaxed), 16);
         assert!(!lod_say(&said), "sixteen lines a run");
         assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    /// The line of the title's own values: `key=value`, in order, split on
+    /// `", "`.
+    #[test]
+    fn title_values_line_lists_every_pair_in_order() {
+        let pairs = [
+            ("taa", "high".to_owned()),
+            ("resolution", "2560x1440".to_owned()),
+            ("upscaler", "ultra performance".to_owned()),
+        ];
+        assert_eq!(
+            super::title_values_line(&pairs),
+            "settings       the title's own values: taa=high, resolution=2560x1440, upscaler=ultra performance"
+        );
+        assert!(super::title_values_line(&[]).ends_with("values: "));
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:

@@ -8,6 +8,11 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 
 | Command | Description |
 |---|---|
+| `larp.exe inspect <PE> [--imports] [--exports]` | Shows a PE image's headers, sections, imports, TLS, and build ID; the optional switches list imported or exported functions. |
+| `larp.exe census [PATH ...] [--strict] [--missing]` | Summarises import coverage under the supplied paths, defaulting to `LARP_GAME_DIR`; `--strict` excludes host pass-through and `--missing` lists uncovered imports. |
+| `larp.exe lib-exports <LIB> [--list]` | Lists export pairs described by an import library; `--list` prints every pair instead of counts per DLL. |
+| `larp.exe shader-info <PATH ...> [--verbose] [--disasm]` | Finds shader containers in files or directories (including uncompressed engine archives); `--disasm` also prints decoded native instructions and implies `--verbose`. |
+| `larp.exe translate <PATH ...> [--validate] [--pipelines] [--list] [--jobs <N>]` | Translates shader containers and SGD5 files; `--validate` checks DXIL, `--pipelines` also creates host D3D12 pipelines, and `--jobs` sets worker threads (default: logical core count). |
 | `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget` caps memory for streamed textures and geometry. `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. |
 | `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). |
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |

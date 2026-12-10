@@ -176,14 +176,15 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 }
 
 /// The tags in `range` of `bytes`, up to and including the first end tag.
-/// `None` when `range` is out of bounds (including `range.start > range.end`)
-/// or a tag runs past the range.
+/// `None` when `range` is out of bounds (including `range.start > range.end`),
+/// a tag runs past the range, or no end tag appears in the range.
 fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
     if range.start > range.end || range.end > bytes.len() {
         return None;
     }
     let mut found = Vec::new();
     let mut at = range.start;
+    let mut ended = false;
     while at < range.end {
         let head = u16_at(bytes, at)?;
         let code = head >> 6;
@@ -201,11 +202,15 @@ fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
             body: body..end,
         });
         if code == END {
+            if body != end {
+                return None;
+            }
+            ended = true;
             break;
         }
         at = end;
     }
-    Some(found)
+    ended.then_some(found)
 }
 
 /// The placements among `tags` of `bytes`, frame by frame. `None` when a
@@ -854,6 +859,15 @@ mod tests {
     }
 
     #[test]
+    fn malformed_end_tags_are_refused() {
+        let missing_end = movie(&[tag(DEFINE_SPRITE, &[1, 2, 3, 4])]);
+        let end_with_body = movie(&[tag(END, &[0])]);
+
+        assert!(Movie::parse(&missing_end).is_none());
+        assert!(Movie::parse(&end_with_body).is_none());
+    }
+
+    #[test]
     fn bytes_that_are_no_movie_are_not_parsed() {
         let good = movie(&[tag(END, &[])]);
         let mut compressed = good.clone();
@@ -944,8 +958,8 @@ mod tests {
     #[test]
     fn a_shape_tag_too_short_for_an_id_names_no_shape() {
         // The empty shape's id would otherwise be read from the next tag's
-        // header, which reads as 7.
-        let movie = movie(&[tag(DEFINE_SHAPE_3, &[]), tag(END, &[0; 7])]);
+        // header, which reads as 0.
+        let movie = movie(&[tag(DEFINE_SHAPE_3, &[]), tag(END, &[])]);
 
         let parsed = Movie::parse(&movie).unwrap();
 
