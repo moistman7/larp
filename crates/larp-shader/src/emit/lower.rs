@@ -5044,6 +5044,10 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            // by hash: LDS a replaced stretch of the code needs beyond the console's ([`super::by_hash::lds_bytes`])
+            if let Some(bytes) = super::by_hash::lds_bytes(&x.native.code) {
+                s.lds_dwords = s.lds_dwords.max(bytes / 4);
+            }
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {

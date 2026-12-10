@@ -216,6 +216,24 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
+/// LDS a program takes that its console header does not give it: what a [`CODE`] entry of the
+/// same program needs beyond the console's allocation. The key is the [`CODE`] one (the length
+/// and FNV-1a of the code as stored), so the size goes with the code that needs it. (From Nerr
+/// 5.1's reflection fix, global illumination high and ultra.)
+const LDS_BYTES: &[(usize, u64, u32)] = &[
+    // CS_TemporalResolve2_Opaque_FrameStatistics: the 192-entry cache of its [`CODE`] entries
+    // (12-byte entries at 4..2308, 4-byte ones at 2308..3076, the counter at 0).
+    (8512, 0x425f_4f8e_ab8c_7578, 3584),
+    // CS_TemporalResolve1_Alpha: the same cache in its [`CODE`] entries.
+    (9728, 0x4a91_3b36_d8c4_f41d, 3584),
+];
+
+/// The LDS bytes [`LDS_BYTES`] gives the program whose GFX10 code as stored is `code`, if any.
+pub(crate) fn lds_bytes(code: &[u8]) -> Option<u32> {
+    let (len, fnv) = (code.len(), code_key(code));
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
@@ -1068,6 +1086,18 @@ mod tests {
 
     /// Each program [`ROUNDED_POINT_SAMPLES`] names gets the move in its lowering details, and
     /// a program it does not name does not.
+    /// Each [`LDS_BYTES`] entry goes with [`CODE`] entries of the same program (the reflections'
+    /// temporal resolves, Nerr 5.1), in whole dwords within D3D12's 32 KiB of group memory.
+    #[test]
+    fn lds_bytes_go_with_code_entries_of_their_program() {
+        assert!(!LDS_BYTES.is_empty());
+        for &(len, fnv, bytes) in LDS_BYTES {
+            assert!(CODE.iter().any(|c| c.len == len && c.fnv == fnv), "{fnv:016x}");
+            assert!(bytes % 4 == 0 && bytes <= 32 * 1024, "{fnv:016x}: {bytes}");
+        }
+        assert_eq!(lds_bytes(&[0u8; 16]), None);
+    }
+
     #[test]
     fn rounded_point_samples_reach_the_lowering() {
         assert!(!ROUNDED_POINT_SAMPLES.is_empty());
