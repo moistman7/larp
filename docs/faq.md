@@ -99,3 +99,11 @@ On foot, `controls.ini` bindings are independent, not context-sensitive override
 
 ### 13. Can I change the title's recording-thread count?
 On builds with a supported recording-thread hook, `LARP_SUBRENDER_WORKERS` can request 6–8 recording threads. Leave it unset to use the highest supported count, or set it to `5` to keep the title's built-in count. Values outside the supported range are ignored; unsupported title builds stay at five threads.
+
+---
+
+### 14. Why do pipelines still take a long time to load at the menu on repeat launches with NVIDIA on Windows?
+
+Even when `larp` finds its pipeline blobs, NVIDIA's driver can have more work to do. Its separate disk cache holds compiled shaders and evicts older entries when it approaches its size limit. In **NVIDIA Control Panel → Manage 3D settings → Global Settings → Shader Cache Size**, try a larger limit that fits your free disk space, or **Unlimited** if you have room. Keep the caches intact and compare repeat launches with the same build and settings. [NVIDIA's Shader Cache Size reference](https://www.nvidia.com/content/Control-Panel-Help/vLatest/en-us/mergedProjects/nv3D/Manage_3D_Settings_%28reference%29.htm)
+
+On `v1.1.12`, one RTX 5070 Ti user (driver 621.47) kept extra pipelines resident, selected **Unlimited**, and also moved a legacy driver cache file. The next two menu waits took 1 min 45 s and 1 min 6 s as the cache grew. Those timings include cache warming. [Setup and timings from issue #2512](https://github.com/larpcity/larp/issues/2512)

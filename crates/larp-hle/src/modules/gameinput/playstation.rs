@@ -2625,8 +2625,34 @@ mod tests {
     #[ignore = "needs a pad: cargo test -p larp-hle connected_playstation_triggers -- --ignored --nocapture"]
     fn connected_playstation_triggers() {
         use std::time::{Duration, Instant};
-        // `test_mode` is read once, and nothing else has asked yet.
-        // SAFETY: this test runs by itself; no other thread reads the environment.
+        // `trigger_setting` caches `LARP_DS_TRIGGERS` in a `LazyLock` for the
+        // whole process, so the `2` this test needs would stay `Test` for every
+        // later test of the binary: they scale their effects (7) and get the
+        // fixed test effect instead (255) (#3502). Run in a process of its own,
+        // as the descriptor tests of `larp-gpu` do.
+        const CHILD: &str = "LARP_TEST_DS_TRIGGERS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out =
+                std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args([
+                        "--exact",
+                        "modules::gameinput::playstation::tests::connected_playstation_triggers",
+                        "--ignored",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, "1")
+                    .output()
+                    .expect("the test binary started again");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // One test run: a name that matches none passes with 0.
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
+        // SAFETY: this test has the process to itself; no other thread reads the environment.
         unsafe { std::env::set_var("LARP_DS_TRIGGERS", "2") };
         let found = Instant::now();
         while pads().is_empty() && found.elapsed() < Duration::from_secs(5) {

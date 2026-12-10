@@ -1066,11 +1066,6 @@ mod tests {
 
     use super::*;
 
-    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
-    /// twice only the first entry would be read, and a list that names one twice holds a copy
-    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
-    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
-    /// depend on the order.
     /// Each program [`ROUNDED_POINT_SAMPLES`] names gets the move in its lowering details, and
     /// a program it does not name does not.
     #[test]
@@ -1082,6 +1077,11 @@ mod tests {
         assert!(!lowering_of(0).rounded_points);
     }
 
+    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
+    /// twice only the first entry would be read, and a list that names one twice holds a copy
+    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
+    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
+    /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
         let tables: [(&str, Vec<u64>); 14] = [

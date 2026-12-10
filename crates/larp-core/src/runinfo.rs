@@ -35,8 +35,13 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    /// The two tests share `FACTS`: one holds its lock on purpose, which makes
+    /// the other's non-blocking read come back empty when they run at once.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_fact_is_kept_and_replaced() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(super::get("runinfo-test"), None);
         super::set("runinfo-test", "a");
         super::set("runinfo-test", String::from("b"));
@@ -45,6 +50,7 @@ mod tests {
 
     #[test]
     fn crash_report_read_does_not_wait_for_a_fact_writer() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let facts = super::FACTS.lock().unwrap_or_else(|e| e.into_inner());
         let (done, result) = mpsc::channel();
         let reader = std::thread::spawn(move || {

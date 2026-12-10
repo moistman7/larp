@@ -19,6 +19,14 @@ summary. The JSON gives FPS from frame-weighted milliseconds, the median of
 window P95 values and the largest reported interval. A full-run P95 cannot be
 reconstructed from window percentiles. Boundaries select whole reports.
 
+Compare `interval_change_p95_ms` in the CSV when two windows have similar FPS
+but one looks less smooth. It is the 95th percentile of the absolute difference
+between consecutive title-present intervals in that window, in milliseconds.
+The JSON gives the median of these window P95s and the number of windows with
+a measurement. Older logs without the change statistic leave it blank.
+These timings describe title presents; display scanout and generated frames
+need a separate measurement.
+
 Optional GPU columns need `LARP_CARD_TIMES=1` and a matching frame count.
 The logger lists only the heaviest zones. A missing zone stays unknown and
 coverage counts reports containing each metric. Queue waits may overlap.

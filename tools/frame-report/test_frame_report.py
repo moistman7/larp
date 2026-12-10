@@ -45,6 +45,23 @@ class FrameTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             frame_report.summarize([])
 
+    def test_interval_changes_are_separate_from_interval_percentiles(self):
+        marker = ("2026-01-01T00:00:00Z times between presents over 60 frames: "
+                  "median 20, 95th percentile 30, longest 30")
+        change = "; change from one to the next: median 0 ms, 95th percentile {}, largest 20"
+        fps = "50 fps, 20 ms/frame, 8 draws/frame; dropped per frame: 0"
+        rows = list(frame_report.windows([
+            marker + change.format(0), fps, marker + change.format(20), fps, marker, fps,
+        ]))
+        self.assertEqual([r["p95"] for r in rows], [30, 30, 30])
+        self.assertEqual([r["interval_change_p95_ms"] for r in rows], [0, 20, None])
+        result = frame_report.summarize(rows)
+        self.assertEqual(result["median_window_interval_change_p95_ms"], 10)
+        self.assertEqual(result["coverage"]["interval_change_p95_ms"], 2)
+        self.assertIsNone(frame_report.summarize(rows[-1:])["median_window_interval_change_p95_ms"])
+        incomplete = marker.replace("95th percentile 30, ", "") + change.format(20)
+        self.assertEqual(list(frame_report.windows([incomplete, fps])), [])
+
     def test_offsets_midnight_fraction_and_exclusive_end(self):
         lines = []
         for stamp in [
