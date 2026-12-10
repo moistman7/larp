@@ -577,6 +577,17 @@ pub(crate) fn send(host: &crate::host::Host) {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
+        // The copy queue writes other chunks of the pieces' buffers while the graphics queue
+        // maps theirs: D3D12's debug layer calls a mapping of a resource while another queue
+        // has writes to it in the air a race (message 1047; seen before a page fault on an
+        // RX 9070 XT). New geometry mappings go behind the copies sent so far, as unmappings
+        // do (`Host::tiles_send`, which waited above when there were any). The copy queue only
+        // waits for mappings signalled before this, so neither queue waits for the other.
+        // `LARP_TILES_AFTER_COPIES=0` leaves it out. Local change, after thanos-larp 5.6
+        // (from larp 1.3.0 / larp-amd 4.6.1).
+        if geometry && unmaps.is_empty() && tiles_after_copies() {
+            host.tiles_behind_copies();
+        }
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
     if geometry {
@@ -589,6 +600,13 @@ pub(crate) fn send(host: &crate::host::Host) {
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
+/// Whether new mappings of the pieces' buffers go behind the copy queue's writes ([`send`]): on
+/// unless `LARP_TILES_AFTER_COPIES=0`.
+fn tiles_after_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TILES_AFTER_COPIES").map_or(true, |v| v.trim() != "0"))
+}
+
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
