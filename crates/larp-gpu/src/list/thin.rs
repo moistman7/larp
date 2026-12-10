@@ -132,12 +132,55 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `IUnknown::AddRef` (vtable slot 1) of an object the title names in a
+/// recorded call (from VODKA 0.5.2's deferred-list use-after-free fix: a
+/// title that releases a pipeline, resource or heap before our threads have
+/// translated the call crashed in the driver, `0xC0000005` in `nvwgf2umx`).
+///
+/// # Safety
+/// `ptr` is null or a live object of ours whose vtable slot 1 is `AddRef`.
+#[inline]
+unsafe fn com_add_ref(ptr: This) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: the caller's; every object starts with its vtable.
+    let add_ref: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*ptr).table().add(1)) };
+    add_ref(ptr);
+}
+
+/// `IUnknown::Release` (vtable slot 2), for a [`com_add_ref`] before.
+///
+/// # Safety
+/// `ptr` had a [`com_add_ref`] not yet released.
+#[inline]
+unsafe fn com_release(ptr: This) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: the caller's.
+    let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*ptr).table().add(2)) };
+    release(ptr);
+}
+
+fn release_refs(refs: Vec<usize>) {
+    for ptr in refs {
+        // SAFETY: each came from `Front::retain`, which added the reference.
+        unsafe { com_release(ptr as This) };
+    }
+}
+
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
 #[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    /// Objects named by `words`, held ([`Self::retain`]) until the recording
+    /// is translated or let go; they go to [`Inner::refs`] with the words.
+    refs: Vec<usize>,
+    /// The last object held (repeated binds of one pipeline or heap).
+    last_ref: usize,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -152,6 +195,24 @@ impl Drop for Front {
 }
 
 impl Front {
+    /// Holds an object a recorded call names until the recording is
+    /// translated or let go, so a translating thread never reads one the
+    /// title has already released.
+    #[inline]
+    fn retain(&mut self, ptr: This) {
+        if self.closed || self.recording.is_none() || ptr.is_null() {
+            return;
+        }
+        let addr = ptr as usize;
+        if addr == self.last_ref {
+            return;
+        }
+        // SAFETY: the title is passing this object into a list call now.
+        unsafe { com_add_ref(ptr) };
+        self.refs.push(addr);
+        self.last_ref = addr;
+    }
+
     /// Lets go of the recording there is: one never submitted is not run
     /// any further (its calls are passed over).
     fn leave(&mut self) {
@@ -161,6 +222,11 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.last_ref = 0;
+        let refs = std::mem::take(&mut self.refs);
+        if !refs.is_empty() {
+            release_refs(refs);
+        }
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -171,6 +237,7 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -216,10 +283,13 @@ impl Front {
         }
         let fresh = held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(chunk() + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        let refs = std::mem::take(&mut self.refs);
+        self.last_ref = 0;
         recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
+            inner.refs.extend(refs);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if !schedule {
@@ -320,6 +390,9 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    /// Objects the chunks name, held ([`Front::retain`]) until the stream
+    /// closes or the recording goes.
+    refs: Vec<usize>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The list of ours (0: none yet).
@@ -417,9 +490,13 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                // Nothing after the close reads them (chunks still queued
+                // name only what was held with them).
+                let refs = if inner.chunks.is_empty() { std::mem::take(&mut inner.refs) } else { Vec::new() };
                 self.done.store(true, Release);
                 drop(inner);
                 give_back(kept);
+                release_refs(refs);
             }
             self.moved.notify_all();
         }
@@ -445,6 +522,7 @@ impl Drop for Recording {
                 unsafe { drop(Box::from_raw(inner.back as *mut List)) };
             }
         }
+        release_refs(std::mem::take(&mut inner.refs));
     }
 }
 
@@ -675,6 +753,9 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
 trait Word: Copy {
     fn word(self) -> u64;
     fn unword(w: u64) -> Self;
+    /// Holds the object an argument names, if it names one.
+    #[inline]
+    fn retain(self, _front: &mut Front) {}
 }
 macro_rules! words {
     ($($t:ty),*) => { $(impl Word for $t {
@@ -684,7 +765,21 @@ macro_rules! words {
         fn unword(w: u64) -> Self { w as $t }
     })* };
 }
-words!(u8, u32, i32, u64, This);
+words!(u8, u32, i32, u64);
+impl Word for This {
+    #[inline]
+    fn word(self) -> u64 {
+        self as u64
+    }
+    #[inline]
+    fn unword(w: u64) -> Self {
+        w as This
+    }
+    #[inline]
+    fn retain(self, front: &mut Front) {
+        front.retain(self);
+    }
+}
 impl Word for f32 {
     #[inline]
     fn word(self) -> u64 {
@@ -704,7 +799,9 @@ macro_rules! plain {
         #[repr(u64)]
         enum Plain { $($op),* , END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
-            front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
+            let f = front(this);
+            $(Word::retain($a, f);)*
+            f.put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
         /// Whether `op` was one of them; made on `list`.
         #[inline]
@@ -873,7 +970,15 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     if !barriers.is_null() {
-        front(this).put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
+        let f = front(this);
+        // SAFETY: the title passes `count` barriers.
+        for b in unsafe { std::slice::from_raw_parts(barriers, count as usize) } {
+            f.retain(b.first);
+            if b.kind == 1 {
+                f.retain(b.second as This);
+            }
+        }
+        f.put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
     }
     0
 }
@@ -918,16 +1023,32 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     }
     // SAFETY: as above.
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    let f = front(this);
     let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
     let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
     for g in gs {
         heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
         let size = group_record_size(g.kind).unwrap_or(0);
-        blobs.push(bytes_of(g.records, size * g.count as usize));
+        let bytes = bytes_of(g.records, size * g.count as usize);
+        // The resource of each texture (at 24) or buffer (at 16) record.
+        let at = match g.kind {
+            1 => Some(24usize),
+            2 => Some(16usize),
+            _ => None,
+        };
+        if let Some(at) = at
+            && size >= at + size_of::<usize>()
+        {
+            for record in bytes.chunks_exact(size) {
+                let raw = usize::from_ne_bytes(record[at..at + size_of::<usize>()].try_into().unwrap_or_default());
+                f.retain(raw as This);
+            }
+        }
+        blobs.push(bytes);
     }
     let mut args = vec![u64::from(count), 1];
     args.extend_from_slice(&heads);
-    front(this).put_with(BARRIER_GROUPS, &args, &blobs);
+    f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
@@ -944,7 +1065,14 @@ extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    let f = front(this);
+    if count > 0 {
+        // SAFETY: the title passes `count` descriptor heaps.
+        for &heap in unsafe { std::slice::from_raw_parts(items, count as usize) } {
+            f.retain(heap);
+        }
+    }
+    f.put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
     let count = if values.is_null() { 0 } else { count };
@@ -1073,8 +1201,14 @@ extern "system" fn copy_texture_region(
     if dst.is_null() || src.is_null() {
         return;
     }
+    let f = front(this);
+    // SAFETY: checked non-null; the title passes copy locations.
+    unsafe {
+        f.retain((*dst).resource);
+        f.retain((*src).resource);
+    }
     let boxed = !source_box.is_null();
-    front(this).put_with(
+    f.put_with(
         COPY_TEXTURE,
         &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
         &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
@@ -1471,5 +1605,53 @@ mod upload_tests {
         unsafe { std::ptr::write_bytes(place, 0xab, 100) };
         assert_eq!(list.thin.unrecorded.len(), 1);
         assert!(list.thin.words.is_empty(), "nothing is written down on a closed list");
+    }
+
+    /// A recording holds the objects its calls name (VODKA 0.5.2's
+    /// deferred-list use-after-free fix): released by the title while the
+    /// recording lives, the object stays until the recording is let go.
+    #[test]
+    fn a_recording_holds_the_objects_it_names_until_let_go() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[repr(C)]
+        struct Dummy {
+            object: Object,
+            dropped: *const AtomicBool,
+        }
+        impl Drop for Dummy {
+            fn drop(&mut self) {
+                // SAFETY: the flag outlives the dummy (test scope).
+                unsafe { (*self.dropped).store(true, Ordering::SeqCst) };
+            }
+        }
+        extern "system" fn dummy_release(this: This) -> u32 {
+            object::release_boxed::<Dummy>(this)
+        }
+        static DUMMY_TABLE: Table<8> = {
+            let mut f = object::missing_table::<{ object::PIPELINE }, 8>();
+            f[2] = dummy_release as *const ();
+            Table(f)
+        };
+
+        let dropped = AtomicBool::new(false);
+        let dummy = Box::into_raw(Box::new(Dummy { object: Object::new(&DUMMY_TABLE), dropped: &dropped }))
+            .cast_const()
+            .cast::<Object>();
+        object::add_ref(dummy);
+
+        let mut list = closed_list();
+        let this: This = (&*list as *const List).cast();
+        list.thin.retain(dummy);
+        assert!(list.thin.refs.is_empty(), "a closed list holds nothing");
+
+        list.thin.begin(0, dummy);
+        super::set_pipeline(this, dummy);
+        assert_eq!(list.thin.refs.len(), 1, "a repeated bind is held once");
+
+        assert_eq!(dummy_release(dummy), 1);
+        assert!(!dropped.load(Ordering::SeqCst), "the recording keeps it");
+
+        list.thin.leave();
+        assert!(dropped.load(Ordering::SeqCst), "let go with the recording");
     }
 }
