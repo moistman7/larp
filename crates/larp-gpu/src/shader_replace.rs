@@ -240,6 +240,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
+/// Fast-path flag: false while [`HEAP`] is empty so [`heap_structures`] avoids locking and hex-parsing.
+static HEAP_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -1091,11 +1093,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
-        let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
         let hash = ReplacementHash::parse(hash).expect("entry validated the replacement hash");
-        if !heap.contains(&hash) {
-            heap.push(hash);
-        }
+        record_heap_in(&HEAP_NONEMPTY, &HEAP, hash);
     }
     tracing::info!(
         hash,
@@ -1244,14 +1243,47 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     Some(host)
 }
 
-/// Whether the replacement in use for program `hash` picks structures from
-/// the view heap (its `.views` file's `heap` line).
-pub fn heap_structures(hash: &str) -> bool {
+fn record_heap_in(
+    nonempty: &std::sync::atomic::AtomicBool,
+    heap: &std::sync::Mutex<Vec<ReplacementHash>>,
+    hash: ReplacementHash,
+) {
+    let mut heap = heap.lock().unwrap_or_else(|e| e.into_inner());
+    if !heap.contains(&hash) {
+        heap.push(hash);
+    }
+    nonempty.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn heap_structures_in(
+    nonempty: &std::sync::atomic::AtomicBool,
+    heap: &std::sync::Mutex<Vec<ReplacementHash>>,
+    hash: &str,
+) -> bool {
+    if !nonempty.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     ReplacementHash::parse(hash).is_some_and(|hash| {
-        HEAP.lock()
+        heap.lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&hash)
     })
+}
+
+#[cfg(test)]
+fn clear_heap_in(
+    nonempty: &std::sync::atomic::AtomicBool,
+    heap: &std::sync::Mutex<Vec<ReplacementHash>>,
+) {
+    let mut heap = heap.lock().unwrap_or_else(|e| e.into_inner());
+    heap.clear();
+    nonempty.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the replacement in use for program `hash` picks structures from
+/// the view heap (its `.views` file's `heap` line).
+pub fn heap_structures(hash: &str) -> bool {
+    heap_structures_in(&HEAP_NONEMPTY, &HEAP, hash)
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -1437,6 +1469,96 @@ mod tests {
         assert_eq!(
             nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
             NvidiaShadowPolicy::UseOd
+        );
+    }
+
+    #[test]
+    fn heap_structures_fast_path_skips_lock_when_empty_and_tracks_updates() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let nonempty = AtomicBool::new(false);
+        let heap = Mutex::new(Vec::new());
+
+        // Hold `heap` across calls to prove the empty fast path skips both lock and hex parse.
+        let held = heap.lock().unwrap();
+        assert!(!super::heap_structures_in(&nonempty, &heap, "002e93a6cc2aa355"));
+        assert!(!super::heap_structures_in(&nonempty, &heap, "invalid-hash"));
+        drop(held);
+
+        let present = super::ReplacementHash::parse("002e93a6cc2aa355").unwrap();
+        super::record_heap_in(&nonempty, &heap, present);
+        assert!(nonempty.load(Ordering::Acquire));
+        assert!(super::heap_structures_in(&nonempty, &heap, "002e93a6cc2aa355"));
+        assert!(!super::heap_structures_in(&nonempty, &heap, "191ecaed66eea3b1"));
+        assert!(!super::heap_structures_in(&nonempty, &heap, "not-a-hash"));
+
+        super::clear_heap_in(&nonempty, &heap);
+        assert!(!nonempty.load(Ordering::Acquire));
+        let held = heap.lock().unwrap();
+        assert!(!super::heap_structures_in(&nonempty, &heap, "002e93a6cc2aa355"));
+        drop(held);
+    }
+
+    #[ignore = "benchmark"]
+    #[test]
+    fn heap_structures_benchmark() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        const THREADS: usize = 8;
+        const QUERIES_PER_THREAD: usize = 50_000;
+        let hashes = [
+            "002e93a6cc2aa355",
+            "191ecaed66eea3b1",
+            "07c93bfb77fecebb",
+            "deadbeefcafebabe",
+        ];
+
+        let hashes = &hashes;
+        let heap = Mutex::new(Vec::<super::ReplacementHash>::new());
+        let slow_began = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let heap = &heap;
+                s.spawn(move || {
+                    let mut hits = 0usize;
+                    for i in 0..QUERIES_PER_THREAD {
+                        let h = hashes[(i + t) % hashes.len()];
+                        let found = super::ReplacementHash::parse(h).is_some_and(|parsed| {
+                            heap.lock().unwrap_or_else(|e| e.into_inner()).contains(&parsed)
+                        });
+                        hits += usize::from(found);
+                    }
+                    std::hint::black_box(hits);
+                });
+            }
+        });
+        let slow_ms = slow_began.elapsed().as_secs_f64() * 1000.0;
+
+        let nonempty = AtomicBool::new(false);
+        let fast_began = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let nonempty = &nonempty;
+                let heap = &heap;
+                s.spawn(move || {
+                    let mut hits = 0usize;
+                    for i in 0..QUERIES_PER_THREAD {
+                        let h = hashes[(i + t) % hashes.len()];
+                        let found = super::heap_structures_in(nonempty, heap, h);
+                        hits += usize::from(found);
+                    }
+                    std::hint::black_box(hits);
+                });
+            }
+        });
+        let fast_ms = fast_began.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH_PR_A_HEAP_STRUCTURES threads={THREADS} queries={} baseline_locked_ms={slow_ms:.2} lockfree_fast_ms={fast_ms:.2} speedup={:.2}x",
+            THREADS * QUERIES_PER_THREAD,
+            slow_ms / fast_ms.max(0.001),
         );
     }
 }

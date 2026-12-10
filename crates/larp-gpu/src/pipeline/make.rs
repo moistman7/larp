@@ -69,6 +69,10 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Set (`SeqCst`) immediately after [`made`] is populated, paired with
+    /// [`DONE_WAITERS`] so [`notify_done`] skips locking [`DONE`] with zero
+    /// missed wakeups.
+    done: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -105,6 +109,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            done: AtomicBool::new(false),
             base: None,
         }
     }
@@ -126,6 +131,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            done: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -148,10 +154,7 @@ impl Pending {
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            self.finish_with(None);
             return;
         }
         let host = || match &self.base {
@@ -246,9 +249,7 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            notify_done();
             return;
         };
         // A worker or the progress thread can pause retention while the driver builds.
@@ -263,15 +264,12 @@ impl Pending {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
+            self.done.store(true, Ordering::SeqCst);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        notify_done();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -306,6 +304,16 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    fn finish_with(&self, made: Option<HostPipeline>) {
+        let _ = self.made.set(made);
+        self.done.store(true, Ordering::SeqCst);
+        notify_done();
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
@@ -938,6 +946,36 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
+/// [`notify_done`] skips locking [`DONE`] when 0 without losing a wakeup.
+static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct DoneWaiter<'a>(&'a AtomicUsize);
+
+impl<'a> DoneWaiter<'a> {
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for DoneWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn notify_done_in(waiters: &AtomicUsize, done: &(Mutex<()>, Condvar)) {
+    if waiters.load(Ordering::SeqCst) != 0 {
+        let (lock, cond) = done;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cond.notify_all();
+    }
+}
+
+fn notify_done() {
+    notify_done_in(&DONE_WAITERS, &DONE);
+}
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -1213,18 +1251,21 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // does not, so it is raised for as long as it makes it.
         boost_maker(p);
         let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
-                said *= 2;
-                tracing::warn!(
-                    s = started.elapsed().as_secs(),
-                    being_made = waiting(),
-                    shaders = ?p.shaders,
-                    "pipeline: a draw or dispatch is still waiting for it"
-                );
+        if !p.is_done() {
+            let _waiter = DoneWaiter::enter(&DONE_WAITERS);
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut said = Duration::from_secs(60);
+            while !p.is_done() {
+                held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+                if started.elapsed() >= said {
+                    said *= 2;
+                    tracing::warn!(
+                        s = started.elapsed().as_secs(),
+                        being_made = waiting(),
+                        shaders = ?p.shaders,
+                        "pipeline: a draw or dispatch is still waiting for it"
+                    );
+                }
             }
         }
     }
@@ -1580,19 +1621,33 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// worker that takes it raises itself then, the ask being made before
 /// ([`boost_on_pop`]).
 fn until_made(p: &Pending, left: Duration) {
+    until_made_in(p, left, &DONE_WAITERS, &DONE, boost_maker);
+}
+
+fn until_made_in(
+    p: &Pending,
+    left: Duration,
+    waiters: &AtomicUsize,
+    done: &(Mutex<()>, Condvar),
+    mut boost: impl FnMut(&Pending),
+) {
+    if p.is_done() {
+        return;
+    }
     let started = Instant::now();
-    let (lock, done) = &DONE;
+    let (lock, cond) = done;
+    let _waiter = DoneWaiter::enter(waiters);
     loop {
-        boost_maker(p);
+        boost(p);
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.made.get().is_some() {
+        if p.is_done() {
             break;
         }
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
         }
-        let _ = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
+        let _ = cond.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -4034,6 +4089,109 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn done_waiters_skips_lock_when_zero_and_never_misses_a_wakeup() {
+        // When waiters == 0, `notify_done_in` must skip taking the mutex.
+        let waiters = AtomicUsize::new(0);
+        let done = (Mutex::new(()), Condvar::new());
+        let held = done.0.lock().unwrap();
+        std::thread::scope(|s| {
+            let t = s.spawn(|| notify_done_in(&waiters, &done));
+            t.join().unwrap();
+        });
+        drop(held);
+
+        // Stress test wait/notify parity across thousands of concurrent waiter/notifier races.
+        for _ in 0..4_000 {
+            let p = pending("pixel", "wait-notify");
+            let ready = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                let waiter = s.spawn(|| {
+                    ready.wait();
+                    until_made_in(&p, Duration::from_secs(5), &waiters, &done, |_| {});
+                });
+                let notifier = s.spawn(|| {
+                    ready.wait();
+                    let _ = p.made.set(None);
+                    p.done.store(true, Ordering::SeqCst);
+                    notify_done_in(&waiters, &done);
+                });
+                waiter.join().unwrap();
+                notifier.join().unwrap();
+            });
+            assert!(p.is_done(), "waiter timed out or missed wakeup");
+            assert!(p.made.get().is_some());
+        }
+        assert_eq!(waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[ignore = "benchmark"]
+    #[test]
+    fn done_waiters_benchmark() {
+        const THREADS: usize = 8;
+        const ITERS_PER_THREAD: usize = 200_000;
+        const WAKEUPS: usize = 4_000;
+
+        let baseline_done = (Mutex::new(()), Condvar::new());
+        let baseline_began = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..ITERS_PER_THREAD {
+                        let (lock, cond) = &baseline_done;
+                        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        cond.notify_all();
+                    }
+                });
+            }
+        });
+        let baseline_zero_ms = baseline_began.elapsed().as_secs_f64() * 1000.0;
+
+        let waiters = AtomicUsize::new(0);
+        let fast_done = (Mutex::new(()), Condvar::new());
+        let fast_began = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..ITERS_PER_THREAD {
+                        notify_done_in(std::hint::black_box(&waiters), &fast_done);
+                    }
+                });
+            }
+        });
+        let fast_zero_ms = fast_began.elapsed().as_secs_f64() * 1000.0;
+
+        let items: Vec<Arc<Pending>> =
+            (0..WAKEUPS).map(|_| Arc::new(Pending::new(Vec::new(), None))).collect();
+        let ready = std::sync::Barrier::new(2);
+        let wakeup_began = Instant::now();
+        std::thread::scope(|s| {
+            let w = s.spawn(|| {
+                for p in &items {
+                    ready.wait();
+                    until_made_in(p, Duration::from_secs(5), &waiters, &fast_done, |_| {});
+                    assert!(p.is_done());
+                }
+            });
+            let n = s.spawn(|| {
+                for p in &items {
+                    ready.wait();
+                    let _ = p.made.set(None);
+                    p.done.store(true, Ordering::SeqCst);
+                    notify_done_in(&waiters, &fast_done);
+                }
+            });
+            w.join().unwrap();
+            n.join().unwrap();
+        });
+        let wakeup_ms = wakeup_began.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH_PR_A_DONE_WAITERS threads={THREADS} calls={} baseline_locked_ms={baseline_zero_ms:.2} fast_zero_waiter_ms={fast_zero_ms:.2} speedup={:.2}x wakeup_handshakes={WAKEUPS} wakeup_ms={wakeup_ms:.2}",
+            THREADS * ITERS_PER_THREAD,
+            baseline_zero_ms / fast_zero_ms.max(0.001),
+        );
     }
 }
 
