@@ -11184,8 +11184,9 @@ impl Host {
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+            let (interval, flags) = present_params();
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            unsafe { swap_chain.Present(0, present_flags()) }
+            unsafe { swap_chain.Present(interval, flags) }
         })
     }
 
@@ -15123,6 +15124,55 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+}
+
+/// `LARP_VSYNC=1` (also on/true/yes): presents wait for the screen's refresh
+/// (from VODKA 0.5.2). Off by default, as before: interval 0, tearing
+/// allowed where the swap chain was made for it.
+pub(crate) fn vsync_requested() -> bool {
+    static VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VSYNC.get_or_init(|| vsync_word(std::env::var("LARP_VSYNC").ok().as_deref()))
+}
+
+fn vsync_word(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `(sync interval, flags)` of a present: interval 1 without tearing with
+/// [`vsync_requested`], unless Streamline's DLSS-G runs and says it cannot
+/// present with vsync (then interval 0, still without tearing).
+pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
+    present_params_for(vsync_requested(), crate::slfg::live().then(crate::slfg::dlssg_vsync_supported).flatten(), present_flags())
+}
+
+fn present_params_for(vsync: bool, dlssg_vsync: Option<bool>, flags: DXGI_PRESENT) -> (u32, DXGI_PRESENT) {
+    if !vsync {
+        return (0, flags);
+    }
+    if dlssg_vsync == Some(false) {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!("vsync: Streamline's DLSS-G says it cannot present with vsync here; interval 0 without tearing");
+        }
+        return (0, DXGI_PRESENT(0));
+    }
+    (1, DXGI_PRESENT(0))
+}
+
+#[cfg(test)]
+mod vsync_tests {
+    use super::*;
+
+    #[test]
+    fn vsync_is_off_unless_asked_and_steps_back_where_dlssg_refuses() {
+        assert!(!vsync_word(None));
+        assert!(!vsync_word(Some("0")));
+        assert!(vsync_word(Some(" ON ")));
+        assert_eq!(present_params_for(false, None, DXGI_PRESENT_ALLOW_TEARING), (0, DXGI_PRESENT_ALLOW_TEARING));
+        assert_eq!(present_params_for(true, None, DXGI_PRESENT_ALLOW_TEARING), (1, DXGI_PRESENT(0)));
+        assert_eq!(present_params_for(true, Some(true), DXGI_PRESENT_ALLOW_TEARING), (1, DXGI_PRESENT(0)));
+        assert_eq!(present_params_for(true, Some(false), DXGI_PRESENT_ALLOW_TEARING), (0, DXGI_PRESENT(0)));
+    }
 }
 
 struct Presenter {

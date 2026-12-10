@@ -545,6 +545,26 @@ unsafe impl Sync for Proxies {}
 
 static PROXIES: OnceLock<Proxies> = OnceLock::new();
 
+/// What DLSS-G last said of presenting with vsync (`is_vsync_support_available`):
+/// 0 not asked yet, 1 not supported, 2 supported (from VODKA 0.5.2).
+static VSYNC_SUPPORTED: AtomicU32 = AtomicU32::new(0);
+
+/// [`VSYNC_SUPPORTED`] as an answer, `None` while not asked.
+pub(crate) fn dlssg_vsync_supported() -> Option<bool> {
+    match VSYNC_SUPPORTED.load(Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+fn note_vsync_support(state: &abi::DlssgState) {
+    let now = if state.is_vsync_support_available != 0 { 2 } else { 1 };
+    if VSYNC_SUPPORTED.swap(now, Relaxed) != now {
+        tracing::info!(supported = now == 2, asked = crate::host::vsync_requested(), "Streamline: DLSS-G vsync support");
+    }
+}
+
 /// Frame generation through Streamline can run: device and swap chain are
 /// its proxies.
 pub(crate) fn live() -> bool {
@@ -1472,6 +1492,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
+        if code == 0 {
+            note_vsync_support(&s);
+        }
         let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
@@ -1624,6 +1647,7 @@ pub(crate) fn after_present() {
         apply_after_present_state(&FG_PER, None);
         return;
     }
+    note_vsync_support(&state);
     let extra = apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
     let (quiet, say) = quiet_step(QUIET.load(Relaxed), state.num_frames_actually_presented);
     QUIET.store(quiet, Relaxed);
