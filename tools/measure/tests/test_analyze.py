@@ -303,6 +303,16 @@ class AnalyzeTests(unittest.TestCase):
         for line in (
             "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: aborts from=title+0x1234\n",
             "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: calls terminate from=title+0x1234\n",
+            (
+                "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: passed an invalid parameter "
+                "from=title+0x1234\n"
+            ),
+            # An abort inside a host DLL is logged only by the SIGABRT handler, as plain stderr text.
+            "host abort (the process exits with code 3) on thread ThreadId(7) (unnamed): ucrtbase.dll+0x7a3e\n",
+            (
+                "host abort (the process ends with exit code 3, or 0xC0000409 if the C runtime reports the fault) "
+                "on thread ThreadId(7) (unnamed): ucrtbase.dll+0x7a3e\n"
+            ),
         ):
             with self.subTest(line=line):
                 log = support.GOOD_LOG.replace("title exited with 0", "title exited with 3") + line

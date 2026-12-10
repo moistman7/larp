@@ -75,6 +75,8 @@ With `LARP_PROMPTS=auto` (the default) and `LARP_CONTROLS=auto`, prompts follow 
 $env:LARP_PROMPTS = 'keys'
 ```
 
+Original exported icon classes follow the live style too, including hint UI that caches a class instead of looking it up again. Consumers that do not execute the UI scripts retain stock Xbox artwork rather than a keyboard-styled snapshot.
+
 ---
 
 ## 2. PlayStation DualSense / DualSense Edge / DualShock 4

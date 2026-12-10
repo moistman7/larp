@@ -51,6 +51,9 @@ CRASH_MARKERS = (
     # larp-hle's abort and terminate: the CRT's abort exits with 3, which is no crash code.
     "title: aborts",
     "title: calls terminate",
+    "title: passed an invalid parameter",
+    # larp-hle's SIGABRT handler: the only line an abort inside a host DLL leaves, as stderr text.
+    "host abort (",
 )
 DEVICE_REMOVED_MARKERS = (
     "device removed",
