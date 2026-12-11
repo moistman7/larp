@@ -24,9 +24,10 @@ summary. The JSON reports two frame rates:
   one-second sample in each window.
 - `present_fps` divides the number of measured present intervals
   (`present_frames`) by their combined duration in seconds, using the
-  microsecond totals directly. A report without `total interval` contributes
-  to `fps` but contributes no intervals to `present_frames`. If none of the
-  selected reports has a total, `present_frames` is zero and `present_fps` is null.
+  microsecond totals directly. Only reports with a positive `total interval`
+  count toward `present_frames`. Reports with a missing or zero total still
+  contribute to `fps`. Without usable totals, `present_frames` is zero and
+  `present_fps` is null.
 
 For example, 60 intervals spanning exactly one second give `present_fps` of
 60.00. A logged average of 16.7 ms/frame gives `fps` of 59.88 for that window.
