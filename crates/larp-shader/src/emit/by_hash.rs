@@ -689,6 +689,14 @@ fn rule_of(h: u64) -> Option<Rule> {
     if let Some(rule) = TEST_RULE.get() {
         return Some(rule);
     }
+    rule_for_host(h, super::host_nvidia())
+}
+
+/// Local change: upstream #5601 gives CS_ShadowRenderTiledCascadesAlphaCB
+/// (922e1d0ee1e19a85) lane pairs on NVIDIA; this build keeps Nerr's pair-synced
+/// lowering for it ([`PAIR_SYNCED`], verified in game on an RTX 4090), which
+/// lane pairs would replace, so no host takes the exception here.
+fn rule_for_host(h: u64, _nvidia: bool) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -1517,13 +1525,9 @@ mod tests {
 
 #[cfg(test)]
 mod tiled_shadow_tests {
-    use super::stripped_gone_of;
+    use super::{rule_for_host, stripped_gone_of};
 
-    /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
-    /// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
-    /// `abd7a22106898c66`) take lane pairs first (`Rule::LanePairs` in `WHOLE`), so for them a
-    /// stripped form, and the whole stall guard in it, runs only if lane pairs refuse the
-    /// program.
+    /// Keep the stripped forms' marks even for programs that try lane pairs first.
     const SHADOWS: [u64; 9] = [
         0xd7db57731ada919b,
         0xb4b0427232707598,
@@ -1535,6 +1539,18 @@ mod tiled_shadow_tests {
         0x922e1d0ee1e19a85,
         0xbe6ce5d849d51127,
     ];
+
+    #[test]
+    fn cascades_alpha_keeps_the_pair_synced_lowering_on_every_host() {
+        // Local change: no #5601 lane-pairs exception; Nerr's pair syncs take it.
+        let alpha = 0x922e_1d0e_e1e1_9a85;
+        assert!(super::PAIR_SYNCED.contains(&alpha));
+        assert_eq!(rule_for_host(alpha, true), None);
+        assert_eq!(rule_for_host(alpha, false), None);
+        for h in SHADOWS.into_iter().filter(|&h| h != alpha) {
+            assert_eq!(rule_for_host(h, true), rule_for_host(h, false));
+        }
+    }
 
     #[test]
     fn every_shadow_program_is_stripped_gone() {
