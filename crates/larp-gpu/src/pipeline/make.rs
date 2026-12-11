@@ -975,6 +975,18 @@ static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
+/// A worker's make, guarded: a panic inside one (a driver call that
+/// unwinds, a bug of ours) neither kills the worker nor leaves a draw or
+/// the start screen waiting for that pipeline forever; it is left out, as
+/// one that cannot be made. Local change, from GimzzyLarp V4.7 (Legend
+/// 9439cdb).
+fn make_guarded(p: &Pending) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make())).is_err() {
+        tracing::error!(pipeline = %p.key, "host pipeline worker: a make panicked, the pipeline is left out");
+        p.finish_with(None);
+    }
+}
+
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 /// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
@@ -2755,7 +2767,7 @@ fn workers() -> bool {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
+                            make_guarded(&p);
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
