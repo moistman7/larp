@@ -17380,7 +17380,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         // d16: two 16-bit channels per VGPR, low half first.
-        let d16 = name.starts_with("buffer_") && name.contains("_format_d16_");
+        let d16 = (name.starts_with("buffer_") || name.starts_with("tbuffer_")) && name.contains("_format_d16_");
         let plain = name.replace("_format_d16_", "_format_");
         let (typed, count) = match plain
             .strip_prefix("buffer_load_")
@@ -17805,12 +17805,40 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self
-                .format_load(h, off, f, count, raw_in_bounds)?
-                .into_iter()
-                .enumerate()
-            {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            let vals = self.format_load(h, off, f, count, raw_in_bounds)?;
+            if d16 {
+                // Two 16-bit channels per VGPR, low half first, as the console
+                // packs a d16 typed load (local change, from GimzzyLarp V4.7 /
+                // Legend e0d3a88): integers keep their low 16 bits, floats go
+                // to f16 rounded to nearest even, as the memory unit does.
+                let (_, numeric) = buffer_format(f).ok_or("a buffer format")?;
+                let int = matches!(numeric, Numeric::Uint | Numeric::Sint);
+                let k16 = self.s.m.i32(16);
+                let low = self.s.m.i32(0xffff);
+                for k in 0..count.div_ceil(2) {
+                    let mut x = None;
+                    for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                        let v = vals[ch as usize];
+                        let half = if int {
+                            self.s.m.bin(c, Bin::And, v, low)
+                        } else {
+                            let v = self.as_float(v);
+                            self.f16_bits(v, false)
+                        };
+                        x = Some(match x {
+                            Some(hi) => {
+                                let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+                                self.s.m.bin(c, Bin::Or, half, hi)
+                            }
+                            None => half,
+                        });
+                    }
+                    self.write(inst, Reg::V(reg + k as u8), x.ok_or("a channel")?, guard);
+                }
+            } else {
+                for (k, x) in vals.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
             }
             return Ok(());
         }
