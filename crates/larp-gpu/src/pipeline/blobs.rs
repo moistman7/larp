@@ -711,6 +711,9 @@ fn pipeline_in<T>(
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
+            if KINDS[kind] != "compute" {
+                open_driver_cache(&create);
+            }
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
@@ -806,6 +809,34 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     // SAFETY: the nonempty blob owns these bytes until it is released.
     let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), size) };
     Ok(Arc::from(bytes))
+}
+
+/// Once, at the first graphics pipeline created from its blob (at the title's menu, where the
+/// draw history's are made): the same pipeline is also compiled without its blob and let go, so
+/// that the driver goes to its own disk cache there. NVIDIA's driver maps that file
+/// (`%LOCALAPPDATA%\NVIDIA\DXCache\*.nvph`) and reads through it at the first creation that
+/// needs it: measured in play as one creation of 2.2 s (1.39 million page faults); done here it
+/// took 1.9 s at the menu and play had no hold of seconds. Local change, from Nerr 5.2 a31ab508
+/// (kodachrome patch 5). `LARP_DRIVER_CACHE_OPEN=0`: not done. Never in unit tests, whose
+/// `create` counts its calls.
+fn open_driver_cache<T>(create: &impl Fn(Option<&[u8]>) -> windows::core::Result<T>) {
+    if cfg!(test) {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if !larp_core::switch::on_by_default("LARP_DRIVER_CACHE_OPEN") {
+            return;
+        }
+        let began = Instant::now();
+        let made = create(None).is_ok();
+        tracing::info!(
+            made,
+            ms = began.elapsed().as_millis() as u64,
+            "pipeline blobs: one pipeline compiled without its blob at the start, for the driver to open its disk cache \
+             before play (LARP_DRIVER_CACHE_OPEN)"
+        );
+    });
 }
 
 /// What the writer is given.
