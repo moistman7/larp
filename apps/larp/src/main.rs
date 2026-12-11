@@ -234,9 +234,27 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// Declares the process Per-Monitor V2 DPI aware. A process that declares nothing is given a work area and
+/// monitor scaled down by Windows display scaling (125%, 150%), so the title's window was fitted to
+/// that and the desktop compositor stretched it back up: a blurry picture. Whether it was set.
+/// Local change, from GimzzyLarp V4.7 (af0ce7fb).
+fn dpi_aware() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR_V2: isize = -4;
+    // SAFETY: takes a constant context and touches nothing of ours.
+    unsafe { SetProcessDpiAwarenessContext(PER_MONITOR_V2) != 0 }
+}
+
 fn main() -> Result<()> {
     agility::choose();
+    // Before any window: the title's window, its work area and the swap chain in the monitor's own pixels.
+    let dpi_aware = dpi_aware();
     larp_core::logging::init();
+    tracing::info!(per_monitor_v2 = dpi_aware, "start: DPI awareness (false: already set, as by the exe's compatibility setting, or refused)");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
