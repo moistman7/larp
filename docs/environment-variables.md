@@ -28,7 +28,16 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 
 ## 2. Environment Variables (`LARP_*`)
 
-The bundled `series-s.cmd` and `series-x.cmd` launchers clear inherited `LARP_*` variables. In the Windows NVIDIA [v1.3.1-rc.1](https://github.com/larpcity/larp/releases/tag/v1.3.1-rc.1) and rc.2 packages, create `Larp\user.env` beside `options.ini` and put one `NAME=value` setting per line (for example, `LARP_D3D12_DRED=1`). The launcher reads `user.env` after applying `options.ini`, then runs `user.ps1` from the same folder if present.
+The bundled `series-s.cmd` and `series-x.cmd` launchers clear inherited `LARP_*` variables. In the Windows NVIDIA [v1.3.1-rc.1](https://github.com/larpcity/larp/releases/tag/v1.3.1-rc.1) through rc.3, create `Larp\user.env` beside `options.ini` and put one `NAME=value` setting per line (for example, `LARP_D3D12_DRED=1`). The launcher reads `user.env` after applying `options.ini`, then runs `user.ps1` from the same folder if present.
+
+Put `user.env` comments on their own lines. In rc.3, `LARP_FRAME_RATE=60 # cap` passes `60 # cap` as the value. Use this form instead:
+
+```ini
+# Override the frame-rate cap
+LARP_FRAME_RATE=60
+```
+
+In rc.3, override the cap with `LARP_FRAME_RATE=60` in `user.env`, which the launcher reads after `options.ini`. If you prefer `user.ps1`, set `$env:LARP_FRAME_RATE = '60'` directly. Changing only `$opt['frame_rate']` in `user.ps1` can change the startup banner while leaving the cap passed to `larp.exe` unchanged.
 
 The Windows NVIDIA v1.3.0 launcher ignores both files. To override a variable on that version, set it after the cleanup block in `Larp\bin\launch.ps1` and reapply the edit after updating that script. Running `larp.exe run` directly inherits the shell environment.
 
@@ -106,7 +115,7 @@ Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `
 | `LARP_REFLEX_SLEEP` | `0`, `off`, `false`, `no` to disable | `1` (on) | Controls whether `reflex::tick_begin()` calls the driver's pre-tick Reflex CPU sleep. Setting `0` skips only the pre-tick sleep while keeping Streamline Reflex and PCL frame markers active for DLSS Frame Generation. Not a free throughput switch: skipping the pre-tick sleep can keep ~1 additional frame queued on the host, trading input-to-photon latency for copy/graphics queue overlap (observed under Linux Proton / vkd3d-proton; native Windows untested). |
 | `LARP_DITTOSR_PATH` | `<folder>` | `dittosr\` beside `larp.exe` | Folder holding DittoSR's `amd_fidelityfx_dx12.dll` (and its `dittosr.ini`): the upscaler `dittosr` and the frame generator `ditto` in the `F10` menu. DittoSR's frame generation is given the frame without the interface and the interface is put back over its frames unmoved (off with `LARP_FG_HUDLESS=0`). |
 | `LARP_MOUSE_CAMERA` | `direct`, `1`, `native` / `stick`, `0`, `off` | `direct` (when MnK is on) | Direct 1:1 mouse camera (no stick deadzone/smoothing, automatic fallback in menus/wheels/non-1.0.2.1 builds), ported from Darner. Set to `stick` or `0` to restore right-stick mouse emulation; `LARP_MOUSE_CAMERA_SENS` sets radians per mouse count (default `0.0015`). |
-| `LARP_WALK_KEY` | key name(s), e.g. `G` | unset (no walk key) | Hold to walk: the left stick is shortened to `LARP_WALK_SCALE`. `walk` in `controls.ini` wins. |
+| `LARP_WALK_KEY` | key name(s), e.g. `G` | unset | Hold to walk: the left stick is shortened to `LARP_WALK_SCALE`. A `walk` binding wins, and Classic PC (the default profile) has one (`G`), so this is read only with Modern PC or a Custom layout without `walk`. |
 | `LARP_WALK_SCALE` | `0.1`-`0.95` | `0.4` | Left-stick length while the walk key is held (`walk_scale` in `controls.ini`). |
 | `LARP_LMB_MELEE` | `0`, `1` | `0` | On foot and unarmed, LMB also presses X (melee); never with a weapon. Needs build 1.0.2.1 (`lmb_melee`). |
 | `LARP_ADS_SENS` | `0.1`-`2.0` | `1.0` | Look sensitivity multiplier while aiming a weapon on foot, stick and direct camera (`ads_sensitivity`). Needs build 1.0.2.1. |
