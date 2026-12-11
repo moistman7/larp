@@ -1206,16 +1206,44 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// The host's input: pads from SDL when it starts, else from XInput and,
+/// unless `LARP_DUALSENSE=0`, PlayStation pads over HID; the keyboard either
+/// way.
 fn host() -> Box<dyn Source> {
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            let hid = playstation::mode() != playstation::Mode::Off;
+            tracing::warn!("{}", no_sdl_note(hid, &why));
             Box::new(host::Host::default())
         }
     }
+}
+
+/// The log line when SDL does not start, saying which pads larp's own backend
+/// reads: XInput's, and DualShock 4 / DualSense over HID when `hid`.
+fn no_sdl_note(hid: bool, why: &str) -> String {
+    if hid {
+        format!("host pads: from XInput, and DualShock 4 / DualSense over HID: {why}")
+    } else {
+        format!(
+            "host pads: from XInput only (LARP_DUALSENSE=0 turns off DualShock 4 / DualSense over HID): {why}"
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn no_sdl_note_names_the_hid_pads_only_when_they_are_read() {
+    let on = no_sdl_note(true, "SDL3.dll not loaded from X");
+    assert_eq!(
+        on,
+        "host pads: from XInput, and DualShock 4 / DualSense over HID: SDL3.dll not loaded from X"
+    );
+    let off = no_sdl_note(false, "SDL3.dll not loaded from X");
+    assert!(off.starts_with("host pads: from XInput only"));
+    assert!(off.contains("LARP_DUALSENSE=0"));
+    assert!(off.ends_with(": SDL3.dll not loaded from X"));
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
