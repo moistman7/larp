@@ -692,11 +692,12 @@ fn rule_of(h: u64) -> Option<Rule> {
     rule_for_host(h, super::host_nvidia())
 }
 
-/// Local change: upstream #5601 gives CS_ShadowRenderTiledCascadesAlphaCB
-/// (922e1d0ee1e19a85) lane pairs on NVIDIA; this build keeps Nerr's pair-synced
-/// lowering for it ([`PAIR_SYNCED`], verified in game on an RTX 4090), which
-/// lane pairs would replace, so no host takes the exception here.
-fn rule_for_host(h: u64, _nvidia: bool) -> Option<Rule> {
+fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
+    // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
+    // On NVIDIA keep both halves in that decision when targeting 32-lane waves.
+    if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
+        return Some(Rule::LanePairs);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -1525,7 +1526,7 @@ mod tests {
 
 #[cfg(test)]
 mod tiled_shadow_tests {
-    use super::{rule_for_host, stripped_gone_of};
+    use super::{Rule, rule_for_host, stripped_gone_of};
 
     /// Keep the stripped forms' marks even for programs that try lane pairs first.
     const SHADOWS: [u64; 9] = [
@@ -1541,11 +1542,9 @@ mod tiled_shadow_tests {
     ];
 
     #[test]
-    fn cascades_alpha_keeps_the_pair_synced_lowering_on_every_host() {
-        // Local change: no #5601 lane-pairs exception; Nerr's pair syncs take it.
+    fn cascades_alpha_pairs_on_nvidia_only() {
         let alpha = 0x922e_1d0e_e1e1_9a85;
-        assert!(super::PAIR_SYNCED.contains(&alpha));
-        assert_eq!(rule_for_host(alpha, true), None);
+        assert_eq!(rule_for_host(alpha, true), Some(Rule::LanePairs));
         assert_eq!(rule_for_host(alpha, false), None);
         for h in SHADOWS.into_iter().filter(|&h| h != alpha) {
             assert_eq!(rule_for_host(h, true), rule_for_host(h, false));
