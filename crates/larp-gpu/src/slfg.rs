@@ -414,21 +414,37 @@ fn ui_format() -> u32 {
 const RECOMPOSE_AFTER: u32 = 8;
 
 /// Whether user interface recomposition is to be on, given the presents in
-/// a row the interface was tagged at (`run`, this one counted) and whether
-/// it is on: on after [`RECOMPOSE_AFTER`], kept while the run goes on, off
-/// at once when it breaks.
-fn wants_recomposition(run: u32, on: bool) -> bool {
-    run > 0 && (on || run >= RECOMPOSE_AFTER)
+/// a row the interface was tagged at (`run`, this one counted), whether it
+/// is on, and whether frame generation itself is being switched on at this
+/// present (`starting`): on after [`RECOMPOSE_AFTER`], kept while the run
+/// goes on, off at once when it breaks. With frame generation starting and
+/// the interface tagged, it is on in that same `slDLSSGSetOptions` call:
+/// each call holds the present 100-250 ms (Streamline's "frame rate over
+/// 100 ms"; Nerr 5.2 measured 150-250), and a second one eight presents
+/// later doubled the hitch at every return from a menu or a break
+/// (2026-12-11 play.log: 18 such returns in a session).
+fn wants_recomposition(run: u32, on: bool, starting: bool) -> bool {
+    run > 0 && (on || starting || run >= RECOMPOSE_AFTER)
 }
 
 #[cfg(test)]
 #[test]
 fn recomposition_waits_for_a_run_of_interfaces_and_stops_at_once() {
-    assert!(!wants_recomposition(0, false));
-    assert!(!wants_recomposition(0, true));
-    assert!(!wants_recomposition(RECOMPOSE_AFTER - 1, false));
-    assert!(wants_recomposition(RECOMPOSE_AFTER, false));
-    assert!(wants_recomposition(1, true));
+    assert!(!wants_recomposition(0, false, false));
+    assert!(!wants_recomposition(0, true, false));
+    assert!(!wants_recomposition(RECOMPOSE_AFTER - 1, false, false));
+    assert!(wants_recomposition(RECOMPOSE_AFTER, false, false));
+    assert!(wants_recomposition(1, true, false));
+}
+
+#[cfg(test)]
+#[test]
+fn recomposition_starts_with_frame_generation_in_one_call() {
+    // Frame generation switched on at a present with the interface tagged:
+    // recomposition in the same call, not eight presents later.
+    assert!(wants_recomposition(1, false, true));
+    // Without the interface at that present it still waits for a run.
+    assert!(!wants_recomposition(0, false, true));
 }
 
 /// The format of the frames without the interface (`DXGI_FORMAT`), 0 before
@@ -1514,7 +1530,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     // once at a present without it (a panel of the layer's shown, a frame
     // whose interface is the title's own): it is set before that present.
     let ui_format = ui_format();
-    let recompose = on && !state.recompose_refused && wants_recomposition(state.ui_run, state.recompose);
+    let recompose = on && !state.recompose_refused && wants_recomposition(state.ui_run, state.recompose, !state.on);
     if on == state.on && generated == state.generated && format == state.hudless_format && ui_format == state.ui_format && recompose == state.recompose {
         return;
     }
