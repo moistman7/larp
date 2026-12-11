@@ -82,7 +82,8 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_DIMENSION, D3D12_TEXTURE_BARRIER, ID3D12DescriptorHeap,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -1275,37 +1276,151 @@ fn typeless(format: u32) -> bool {
     matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
 }
 
-/// Records the call's barriers with the entries [`zeroes`] picked sent to
-/// RENDER_TARGET, clears what those name to zero, and takes them on to the
-/// layout the title named.
-fn zero_textures(list: &HostList, read: &Read) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static CLEARED: AtomicU64 = AtomicU64::new(0);
-    let mut first = read.textures.clone();
-    let mut then = Vec::with_capacity(read.zeroed.len());
-    for &i in &read.zeroed {
-        let t = read.textures[i];
-        first[i].layout[1] = LAYOUT_RENDER_TARGET;
-        first[i].access[1] = ACCESS_RENDER_TARGET;
-        first[i].sync[1] = SYNC_RENDER_TARGET;
+/// The batches [`zero_textures`] records: the call's entries with each
+/// picked entry (one per resource and subresource range) sent to
+/// RENDER_TARGET in place, the clears' entries, and the transitions back.
+///
+/// A picked entry's own later entries in the same call naming the same
+/// resource and range are dropped from the first batch: the resource is
+/// in RENDER_TARGET then, not in the layout the picked entry named, so
+/// recording them there would transition it out of RENDER_TARGET before
+/// the clear (and from a layout it is not in). They collapse into the
+/// picked entry: cleared once in RENDER_TARGET, then restored straight
+/// to the last such entry's layout — the layout the title's chain ends
+/// in.
+///
+/// An entry of the same resource, earlier or later, whose range overlaps
+/// the picked entry's without being equal to it leaves the batch as the
+/// title stated, with no clear ([`ranges_overlap`]): recording it against
+/// the resource the clear has put in RENDER_TARGET would name a state it
+/// is no longer in, and its own after layout could move the overlapping
+/// part out of RENDER_TARGET before the clear. The check is symmetric, so
+/// when both overlapping entries are picked neither is injected and the
+/// whole conflicting set stands as the title stated it.
+fn zeroed_batch(textures: &[Texture], zeroed: &[usize]) -> (Vec<Texture>, Vec<Texture>, Vec<usize>) {
+    let mut cleared: Vec<usize> = Vec::new();
+    let mut dropped = vec![false; textures.len()];
+    let mut then = Vec::with_capacity(zeroed.len());
+    for &i in zeroed {
+        let t = textures[i];
+        if cleared.iter().any(|&c| textures[c].resource == t.resource && textures[c].sub == t.sub) {
+            continue;
+        }
+        if (0..textures.len())
+            .filter(|&j| j != i)
+            .any(|j| {
+                textures[j].resource == t.resource
+                    && textures[j].sub != t.sub
+                    && ranges_overlap(t.sub, textures[j].sub)
+            })
+        {
+            continue;
+        }
+        cleared.push(i);
+        // The last entry naming this resource and range: its layout is
+        // where the chain ends, so it is where the restore lands.
+        let last = (i..textures.len())
+            .rev()
+            .find(|&j| textures[j].resource == t.resource && textures[j].sub == t.sub)
+            .unwrap_or(i);
+        let fin = textures[last];
         then.push(Texture {
-            sync: [SYNC_RENDER_TARGET, t.sync[1]],
-            access: [ACCESS_RENDER_TARGET, t.access[1]],
-            layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
+            sync: [SYNC_RENDER_TARGET, fin.sync[1]],
+            access: [ACCESS_RENDER_TARGET, fin.access[1]],
+            layout: [LAYOUT_RENDER_TARGET, fin.layout[1]],
             resource: t.resource,
             sub: t.sub,
             flags: 0,
         });
+        for j in i + 1..=last {
+            if textures[j].resource == t.resource && textures[j].sub == t.sub {
+                dropped[j] = true;
+            }
+        }
     }
+    let mut first = Vec::with_capacity(textures.len());
+    for (idx, t) in textures.iter().enumerate() {
+        if dropped[idx] {
+            continue;
+        }
+        let mut e = *t;
+        if cleared.contains(&idx) {
+            e.layout[1] = LAYOUT_RENDER_TARGET;
+            e.access[1] = ACCESS_RENDER_TARGET;
+            e.sync[1] = SYNC_RENDER_TARGET;
+        }
+        first.push(e);
+    }
+    (first, then, cleared)
+}
+
+/// Whether two entries' subresource ranges of one resource can name a
+/// subresource in common: the whole range meets every range; two single
+/// subresources meet only at the same index; a single index cannot be
+/// placed against a range of mips and slices without the texture's mip
+/// count, so it is always taken to meet it; two ranges meet where their
+/// mip spans and slice spans cross. Planes are not told apart (a clear
+/// takes plane 0 of each mip and slice it names), so ranges differing
+/// only in planes are taken to meet.
+fn ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
+    if a == b {
+        return true;
+    }
+    if a[0] == ALL_SUBRESOURCES || b[0] == ALL_SUBRESOURCES {
+        return true;
+    }
+    let a_single = a[1] == 0;
+    let b_single = b[1] == 0;
+    if a_single && b_single {
+        return false;
+    }
+    if a_single || b_single {
+        return true;
+    }
+    a[0] < b[0].saturating_add(b[1])
+        && b[0] < a[0].saturating_add(a[1])
+        && a[2] < b[2].saturating_add(b[3].max(1))
+        && b[2] < a[2].saturating_add(a[3].max(1))
+}
+
+/// Records the call's barriers with the entries [`zeroes`] picked sent to
+/// RENDER_TARGET, clears what those name to zero, and takes them on to the
+/// layout the title named (see [`zeroed_batch`] for a resource the call
+/// names again after a picked entry). The clears' view slots are reserved
+/// before any barrier is recorded: when they cannot be, the title's own
+/// batch is recorded with nothing cleared and nothing restored, never a
+/// transition through RENDER_TARGET as though the clear had happened
+/// ([`zero_plan`]).
+fn zero_textures(list: &HostList, read: &Read) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CLEARED: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    // The most one clear of the picked entries takes, from each one's
+    // texture: one reservation of this thread's view heap covers every
+    // clear of the call ([`reserve_views`], [`clear_range`]).
+    let needed = cleared_slots(&read.textures, &read.zeroed);
+    let (first, then, cleared) = match zero_plan(&read.textures, &read.zeroed, needed, reserve_views) {
+        Some(batches) => batches,
+        None => {
+            if SKIPPED.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    "alias pool: render target clears skipped, the view heap could not be grown (said once)"
+                );
+            }
+            (read.textures.clone(), Vec::new(), Vec::new())
+        }
+    };
     record(&list.list7, &read.kept, &first);
-    for &i in &read.zeroed {
+    for &i in &cleared {
         let t = &read.textures[i];
         // SAFETY: the texture is borrowed from `read.copies`, live for the call.
         let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
         clear_range(&list.list7, texture, t.sub);
     }
-    record(&list.list7, &[], &then);
-    if CLEARED.fetch_add(read.zeroed.len() as u64, Relaxed) == 0 {
+    if !then.is_empty() {
+        record(&list.list7, &[], &then);
+    }
+    if CLEARED.fetch_add(cleared.len() as u64, Relaxed) == 0 {
         tracing::info!(
             "alias pool: a render target the title takes to a read layout with discard is cleared to zero, as the console's \
              discard leaves it (said once)"
@@ -1313,17 +1428,111 @@ fn zero_textures(list: &HostList, read: &Read) {
     }
 }
 
+/// The batches [`zero_textures`] records: [`zeroed_batch`] of the call's
+/// entries when the clears' `needed` view slots can be reserved, or `None`
+/// when they cannot — then the title's own batch is recorded with nothing
+/// cleared and nothing restored, never a transition through RENDER_TARGET
+/// as though the clear had happened. Nothing to reserve (`needed` zero):
+/// the injection stands without a reservation.
+fn zero_plan(
+    textures: &[Texture],
+    zeroed: &[usize],
+    needed: usize,
+    reserve: impl FnOnce(usize) -> Result<(), ()>,
+) -> Option<(Vec<Texture>, Vec<Texture>, Vec<usize>)> {
+    if needed > 0 && reserve(needed).is_err() {
+        return None;
+    }
+    Some(zeroed_batch(textures, zeroed))
+}
+
+/// The render target view slots the most one of the clears of `zeroed`
+/// takes: each picked entry's range cut to its texture's mips and slices,
+/// as [`clear_range`] clears it. Entries the batch leaves (deduped, or
+/// left as the title stated) are counted as well: the reservation is the
+/// most a clear of the call could take.
+fn cleared_slots(textures: &[Texture], zeroed: &[usize]) -> usize {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut needed = 0usize;
+    for &i in zeroed {
+        // SAFETY: the texture is borrowed from `read.copies`, live for the call.
+        let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&textures[i].resource) }) else { continue };
+        // SAFETY: a plain query on a live resource.
+        let desc = unsafe { texture.GetDesc() };
+        let mips = u32::from(desc.MipLevels).max(1);
+        let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(desc.DepthOrArraySize).max(1)
+        };
+        let (mip_range, slice_range) = clear_ranges(mips, slices, textures[i].sub);
+        needed = needed.max(mip_range.len() * slice_range.len());
+    }
+    needed
+}
+
+/// Grows this thread's render target view heap to `capacity` slots, as the
+/// clears of a call take them ([`RTV_VIEWS`], [`clear_range`]). Fails when
+/// the host has no device or the heap cannot be made.
+fn reserve_views(capacity: usize) -> Result<(), ()> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Some(host) = crate::host::host() else { return Err(()) };
+    RTV_VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        if views.as_ref().is_none_or(|(_, held)| *held < capacity as u32) {
+            // SAFETY: a plain creation on our device.
+            let made = unsafe {
+                host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: capacity.max(16) as u32,
+                    ..Default::default()
+                })
+            };
+            let Ok(made) = made else { return Err(()) };
+            *views = Some((made, capacity.max(16) as u32));
+        }
+        Ok(())
+    })
+}
+
+// This thread's render target view heap for the clears of a call
+// ([`clear_range`]), grown to the most a call has needed
+// ([`reserve_views`]). (A clear's view is read when the clear is
+// recorded, as for every non-shader-visible view, so the slots are free
+// again once the call returns.)
+thread_local! {
+    static RTV_VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The kind of render target view a clear's view of a texture takes:
+/// every texture dimension the allocator places a render target in (its
+/// `d3d12ma` resource classes) has one, so no pooled target's clear is
+/// silently skipped. `array`: more than one array slice.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RtvKind {
+    Texture1D,
+    Texture1DArray,
+    Texture2D,
+    Texture2DArray,
+    Texture3D,
+}
+
+/// The [`RtvKind`] of a texture of `dimension`, which has more than one
+/// array slice: none for a buffer, which is no render target.
+fn rtv_kind(dimension: D3D12_RESOURCE_DIMENSION, array: bool) -> Option<RtvKind> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    match dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => Some(if array { RtvKind::Texture1DArray } else { RtvKind::Texture1D }),
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => Some(if array { RtvKind::Texture2DArray } else { RtvKind::Texture2D }),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => Some(RtvKind::Texture3D),
+        _ => None,
+    }
+}
+
 /// Clears subresource range `sub` (a [`Texture::sub`]) of render target
 /// `texture`, in RENDER_TARGET, to zero.
 fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6]) {
     use windows::Win32::Graphics::Direct3D12::*;
-    // A view a clear: each subresource of the range its own slot of a heap of
-    // this thread's, grown to the most a call has needed. (A clear's view is
-    // read when the clear is recorded, as for every non-shader-visible view, so
-    // the slots are free again once the call returns.)
-    thread_local! {
-        static VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> = const { std::cell::RefCell::new(None) };
-    }
     // SAFETY: a plain query on a live resource.
     let desc = unsafe { texture.GetDesc() };
     let mips = u32::from(desc.MipLevels).max(1);
@@ -1334,22 +1543,9 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
         return;
     }
     let Some(host) = crate::host::host() else { return };
-    VIEWS.with(|views| {
-        let mut views = views.borrow_mut();
-        if views.as_ref().is_none_or(|(_, capacity)| *capacity < count) {
-            let capacity = count.max(16);
-            // SAFETY: a plain creation on our device.
-            let made = unsafe {
-                host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                    NumDescriptors: capacity,
-                    ..Default::default()
-                })
-            };
-            let Ok(made) = made else { return };
-            *views = Some((made, capacity));
-        }
-        let Some((heap, _)) = views.as_ref() else { return };
+    RTV_VIEWS.with(|views| {
+        let held = views.borrow();
+        let Some((heap, _)) = held.as_ref() else { return };
         // SAFETY: plain queries of a live heap and device.
         let (start, step) = unsafe {
             (heap.GetCPUDescriptorHandleForHeapStart(), host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV))
@@ -1360,21 +1556,29 @@ fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub:
                 let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + slot * step as usize };
                 slot += 1;
                 let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
-                match desc.Dimension {
-                    D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                match rtv_kind(desc.Dimension, desc.DepthOrArraySize > 1) {
+                    Some(RtvKind::Texture3D) => {
                         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
                         view.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
                     }
-                    D3D12_RESOURCE_DIMENSION_TEXTURE2D if desc.DepthOrArraySize > 1 => {
+                    Some(RtvKind::Texture2DArray) => {
                         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
                         view.Anonymous.Texture2DArray =
                             D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: 0 };
                     }
-                    D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                    Some(RtvKind::Texture2D) => {
                         view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
                         view.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
                     }
-                    _ => return,
+                    Some(RtvKind::Texture1DArray) => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
+                        view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1 };
+                    }
+                    Some(RtvKind::Texture1D) => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
+                        view.Anonymous.Texture1D = D3D12_TEX1D_RTV { MipSlice: mip };
+                    }
+                    None => return,
                 }
                 // SAFETY: a slot of our heap no other clear of this call
                 // uses, a live resource and a view of a subresource it has.
@@ -2271,5 +2475,253 @@ mod tests {
         // But a use after a SyncAfter NONE does.
         assert!(!scope_cut(&mut scope, [(2, false, true)]));
         assert!(scope_cut(&mut scope, [(2, false, false)]));
+    }
+
+    fn tex(resource: usize, sub: u32, from: u32, to: u32, flags: u32) -> Texture {
+        Texture {
+            sync: [from, to],
+            access: [from, to],
+            layout: [from, to],
+            resource: resource as *mut core::ffi::c_void,
+            sub: [sub, 0, 0, 0, 0, 0],
+            flags,
+        }
+    }
+
+    /// [`tex`] with a whole subresource range of its own.
+    fn ranged(resource: usize, sub: [u32; 6], from: u32, to: u32, flags: u32) -> Texture {
+        Texture {
+            sync: [from, to],
+            access: [from, to],
+            layout: [from, to],
+            resource: resource as *mut core::ffi::c_void,
+            sub,
+            flags,
+        }
+    }
+
+    /// A resource named again after its discard-into-read entry: cleared
+    /// once in RENDER_TARGET, the intermediate entries dropped (they would
+    /// transition it out of RENDER_TARGET, from a layout it is not in),
+    /// and restored straight to the layout its last entry names.
+    /// Unrelated entries pass through untouched; a different subresource
+    /// range of the same resource never collapses.
+    #[test]
+    fn a_resource_named_twice_is_cleared_once_and_restored_to_its_final_layout() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, 4, 0),
+            tex(0x1000, 0, LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, 0),
+            tex(0x1000, 1, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        assert_eq!(cleared, [0], "one clear, at the picked entry");
+        assert_eq!(first.len(), 3, "both later same-range entries dropped, the rest kept");
+        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        assert_eq!(first[0].access[1], ACCESS_RENDER_TARGET);
+        assert_eq!(first[0].sync[1], SYNC_RENDER_TARGET);
+        assert_eq!(first[1].resource as usize, 0x2000, "the unrelated entry passes through");
+        assert_eq!(first[1].layout, textures[2].layout);
+        assert_eq!(first[2].sub, textures[4].sub, "another subresource range is not collapsed");
+        assert_eq!(first[2].layout, textures[4].layout);
+        assert_eq!(then.len(), 1);
+        assert_eq!(then[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ], "restored to the final layout");
+        assert_eq!(then[0].sync[1], textures[3].sync[1]);
+        assert_eq!(then[0].access[1], textures[3].access[1]);
+    }
+
+    /// The common case is unchanged: a picked entry named nowhere else is
+    /// retargeted, cleared, and restored to its own layout.
+    #[test]
+    fn a_resource_named_once_keeps_its_whole_batch() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        assert_eq!(cleared, [0]);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        assert_eq!(first[1].layout, textures[1].layout);
+        assert_eq!(then.len(), 1);
+        assert_eq!(then[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
+    }
+
+    /// The overlap predicate: the whole meets every range; two singles meet
+    /// only at the same index; a single meets a range without the mip count;
+    /// two ranges meet where their mip and slice spans cross.
+    #[test]
+    fn ranges_overlap_is_whole_and_index_and_span() {
+        let whole = WHOLE;
+        let s0 = [0, 0, 0, 0, 0, 0];
+        let s1 = [1, 0, 0, 0, 0, 0];
+        let r12 = [1, 2, 0, 2, 0, 1];
+        assert!(ranges_overlap(whole, s1));
+        assert!(ranges_overlap(s1, whole));
+        assert!(!ranges_overlap(s0, s1), "two different singles are different subresources");
+        assert!(ranges_overlap(s1, s1));
+        assert!(ranges_overlap(s1, r12), "a single cannot be placed against a range without the mip count");
+        assert!(ranges_overlap(r12, [2, 2, 1, 2, 0, 1]), "mips 1-2 slices 0-1 meet mips 2-3 slices 1-2");
+        assert!(!ranges_overlap(r12, [3, 1, 2, 1, 0, 1]), "mips 1-2 slices 0-1 meet neither mip 3 slice 2");
+        assert!(ranges_overlap(r12, r12));
+    }
+
+    /// A whole range picked, named again later by a single subresource: the
+    /// ranges overlap without being equal, so the batch stays as the title
+    /// stated it — no clear, no rewrite, no restore ([`zeroed_batch`]).
+    #[test]
+    fn an_overlapping_later_range_leaves_the_batch_as_the_title_stated() {
+        let textures = [
+            ranged(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        assert!(cleared.is_empty(), "the overlap leaves no clear");
+        assert!(then.is_empty(), "the overlap leaves no restore");
+        assert_eq!(first.len(), 3);
+        for (kept, stated) in first.iter().zip(&textures) {
+            assert_eq!(kept.layout, stated.layout, "the batch is as the title stated it");
+            assert_eq!(kept.access, stated.access);
+            assert_eq!(kept.sync, stated.sync);
+            assert_eq!(kept.resource, stated.resource);
+            assert_eq!(kept.sub, stated.sub);
+        }
+    }
+
+    /// Two ranges of one resource that cross — mips 1-2 of slices 0-1 and
+    /// mips 2-3 of slices 1-2 meet at mip 2, slice 1 — leave the batch as
+    /// the title stated it; ranges that do not cross still collapse into
+    /// the picked entry.
+    #[test]
+    fn crossing_ranges_leave_the_batch_and_disjoint_ones_collapse() {
+        let crossing = [2, 2, 1, 2, 0, 1];
+        let apart = [3, 1, 2, 1, 0, 1];
+        let picked = [1, 2, 0, 2, 0, 1];
+        let textures = [
+            ranged(0x1000, picked, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            ranged(0x1000, crossing, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        assert!(cleared.is_empty(), "the crossing leaves no clear");
+        assert!(then.is_empty(), "the crossing leaves no restore");
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].layout, textures[0].layout);
+        assert_eq!(first[1].layout, textures[1].layout);
+        let textures = [
+            ranged(0x1000, picked, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            ranged(0x1000, apart, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+            ranged(0x1000, picked, LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, 0),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        assert_eq!(cleared, vec![0], "the disjoint range does not leave the batch");
+        assert_eq!(first.len(), 2, "the equal later entry dropped, the disjoint one kept");
+        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        assert_eq!(first[1].sub, apart, "the disjoint range passes through");
+        assert_eq!(then.len(), 1);
+        assert_eq!(then[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ]);
+    }
+
+    /// A single subresource against a later range of mips and slices: the
+    /// index cannot be placed against the range without the texture's mip
+    /// count, so it is taken to meet it and the batch stays as stated.
+    #[test]
+    fn a_single_subresource_against_a_later_range_is_taken_to_meet_it() {
+        let textures = [
+            tex(0x1000, 5, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            ranged(0x1000, [1, 2, 0, 2, 0, 1], LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        assert!(cleared.is_empty());
+        assert!(then.is_empty());
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].layout, textures[0].layout);
+        assert_eq!(first[1].layout, textures[1].layout);
+    }
+
+    /// Both overlapping entries picked: a whole range and a single
+    /// subresource of one resource, both discarded into a read layout.
+    /// The first sees the later overlap and the second sees the earlier
+    /// one, so neither is injected — no clear, no restore, and every
+    /// barrier stands as the title stated it ([`zeroed_batch`]).
+    #[test]
+    fn both_overlapping_entries_in_the_set_leave_the_batch_as_the_title_stated() {
+        let textures = [
+            ranged(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[0, 1]);
+        assert!(cleared.is_empty(), "the overlap leaves no clear");
+        assert!(then.is_empty(), "the overlap leaves no restore");
+        assert_eq!(first.len(), 2);
+        for (kept, stated) in first.iter().zip(&textures) {
+            assert_eq!(kept.layout, stated.layout, "the batch is as the title stated it");
+            assert_eq!(kept.access, stated.access);
+            assert_eq!(kept.sync, stated.sync);
+            assert_eq!(kept.resource, stated.resource);
+            assert_eq!(kept.sub, stated.sub);
+        }
+    }
+
+    /// A picked entry whose overlapping range comes first and is no
+    /// candidate itself: the symmetric check still sees it, so the batch
+    /// stays as the title stated it.
+    #[test]
+    fn an_overlapping_earlier_range_leaves_the_batch_as_the_title_stated() {
+        let textures = [
+            ranged(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[1]);
+        assert!(cleared.is_empty(), "the earlier overlap leaves no clear");
+        assert!(then.is_empty(), "the earlier overlap leaves no restore");
+        assert_eq!(first.len(), 2);
+        for (kept, stated) in first.iter().zip(&textures) {
+            assert_eq!(kept.layout, stated.layout, "the batch is as the title stated it");
+            assert_eq!(kept.access, stated.access);
+            assert_eq!(kept.sync, stated.sync);
+            assert_eq!(kept.resource, stated.resource);
+            assert_eq!(kept.sub, stated.sub);
+        }
+    }
+
+    /// When the clears' view slots cannot be reserved, the injection drops:
+    /// the title's own batch stands with nothing cleared and nothing
+    /// restored, never a transition through RENDER_TARGET as though the
+    /// clear had happened ([`zero_plan`]). Nothing to reserve: the
+    /// injection stands without a reservation.
+    #[test]
+    fn a_failed_view_reserve_leaves_the_batch_as_the_title_stated() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
+        ];
+        assert!(zero_plan(&textures, &[0], 16, |_| Err(())).is_none(), "the reserve failure drops the injection");
+        let (first, then, cleared) = zero_plan(&textures, &[0], 16, |_| Ok(())).unwrap();
+        assert_eq!(cleared, vec![0]);
+        assert_eq!(then.len(), 1);
+        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        let calls = std::cell::Cell::new(0);
+        zero_plan(&textures, &[0], 0, |_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 0, "nothing to reserve: no reservation is made");
+    }
+
+    /// Every texture dimension the allocator places a render target in has
+    /// a view kind, so no pooled target's clear is silently skipped; a
+    /// buffer is no render target.
+    #[test]
+    fn every_texture_dimension_has_a_render_target_view_kind() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE1D, false), Some(RtvKind::Texture1D));
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE1D, true), Some(RtvKind::Texture1DArray));
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE2D, false), Some(RtvKind::Texture2D));
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE2D, true), Some(RtvKind::Texture2DArray));
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE3D, true), Some(RtvKind::Texture3D));
+        assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_BUFFER, false), None);
     }
 }
