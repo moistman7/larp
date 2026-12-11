@@ -301,7 +301,7 @@ pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
-        let fits = |count: u32| {
+        let fits = |count: u32| -> windows::core::Result<()> {
             // SAFETY: plain heap creation; the heap is released at once.
             let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
                 host.device
@@ -312,17 +312,21 @@ pub(crate) fn probe_view_limit() {
                         NodeMask: 0,
                     })
             };
-            made.is_ok()
+            made.map(drop)
         };
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
+        let (views, uncapped_probe_hresult) = if missing_wide_variants == 0 {
+            match fits(UNCAPPED_VIEWS) {
+                Ok(()) => (UNCAPPED_VIEWS, None),
+                Err(error) => (PORTABLE_VIEWS, Some(error.code())),
+            }
         } else {
-            PORTABLE_VIEWS
+            (PORTABLE_VIEWS, None)
         };
         tracing::info!(
             views,
             missing_wide_variants,
+            uncapped_probe_hresult = ?uncapped_probe_hresult,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );

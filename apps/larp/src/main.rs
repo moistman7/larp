@@ -704,12 +704,62 @@ fn show_config() -> Result<()> {
             "save_paths  : (unresolved; LARP_GAME_DIR must contain MicrosoftGame.config with Game/TitleId)"
         );
     }
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
+    // The pipeline folder as `larp run` picks it (`run::pipelines_dir`),
+    // shown without making it. Its settings file is the title's, named by
+    // the game folder's manifest.
+    let settings = cfg.game_dir.as_deref().and_then(|game| {
+        let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
+        let title = larp_hle::runtime::Title::from_manifest(&manifest);
+        Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
+    });
+    let setting = settings.as_deref().and_then(|s| larp_hle::settings::layer_value(s, "pipeline_cache_dir"));
+    let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
+    let (pipelines, from) = pipelines_shown(&cfg.cache_dir, env.as_deref(), setting.as_deref(), settings.as_deref());
+    println!("pipelines   : {}  ({from})", pipelines.display());
+    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir, &pipelines]) {
         if let Err(e) = larp_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
     }
     Ok(())
+}
+
+/// The pipeline folder `larp run` uses and what chose it
+/// (`larp_core::config::pipelines_override`: the environment's, then the
+/// title's settings file `settings`, else the cache's `pipelines`). A
+/// folder `larp run` cannot make or finds inside the source tree is said
+/// there, and the cache's is used.
+fn pipelines_shown(
+    cache_dir: &std::path::Path,
+    env: Option<&std::ffi::OsStr>,
+    setting: Option<&str>,
+    settings: Option<&std::path::Path>,
+) -> (std::path::PathBuf, String) {
+    use larp_core::config::{PipelinesFrom, pipelines_override};
+    match pipelines_override(env, setting) {
+        Some((dir, PipelinesFrom::Env)) => (dir, "from LARP_PIPELINE_CACHE_DIR".to_owned()),
+        Some((dir, PipelinesFrom::Settings)) => (
+            dir,
+            format!("from pipeline_cache_dir in {}", settings.map_or("settings.ini".into(), |s| s.display().to_string())),
+        ),
+        None => (cache_dir.join("pipelines"), "the cache's pipelines folder, the default".to_owned()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn config_shows_the_pipeline_folder_run_uses() {
+    use std::ffi::OsStr;
+    use std::path::Path;
+    let cache = Path::new(r"D:\cache");
+    let ini = Path::new(r"D:\data\7952987A\settings.ini");
+    let (dir, from) = pipelines_shown(cache, Some(OsStr::new(r"E:\pc")), Some(r"F:\pc"), Some(ini));
+    assert_eq!((dir.as_path(), from.as_str()), (Path::new(r"E:\pc"), "from LARP_PIPELINE_CACHE_DIR"));
+    let (dir, from) = pipelines_shown(cache, Some(OsStr::new("")), Some(r"F:\pc"), Some(ini));
+    assert_eq!(dir, Path::new(r"F:\pc"));
+    assert_eq!(from, r"from pipeline_cache_dir in D:\data\7952987A\settings.ini");
+    let (dir, from) = pipelines_shown(cache, None, None, Some(ini));
+    assert_eq!((dir, from.as_str()), (cache.join("pipelines"), "the cache's pipelines folder, the default"));
 }
 
 #[cfg(test)]
