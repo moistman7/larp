@@ -14513,11 +14513,15 @@ impl<'a> Lower<'a> {
                         let mine = self.first_lane_from_half_ballot(a, my_half);
                         let (lo, hi) = self.exchange_halves(c, mine);
                         let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_b, z);
+                        let lo_none = self.s.m.cmp(c, pred::EQ, lo_b, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_b, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        // The upper half's lane only when the lower half has none; with
+                        // neither half in EXEC the console reads lane 0 (`lo`). One select
+                        // on one condition: on NVIDIA (RTX 5070 Ti, driver 610.88) the
+                        // nested `in_lo ? lo : (in_hi ? hi : lo)` returned `hi` when both
+                        // were false, although the DXIL is correct.
+                        let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
+                        self.s.m.select(c, use_hi, hi, lo)
                     } else {
                         // P4-4 (4.1 + 4.4): exchange `(ballot_lo_or_has, mine)` in a single
                         // barrier pair (4 -> 2 barriers), populating `wave64_ballots` when
@@ -14537,11 +14541,11 @@ impl<'a> Lower<'a> {
                             );
                         }
                         let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
+                        let lo_none = self.s.m.cmp(c, pred::EQ, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        // see the cached path above: one select, `lo` unless only `hi` has a lane
+                        let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
+                        self.s.m.select(c, use_hi, hi, lo)
                     }
                 } else {
                     let (mine, _, _) = self.first_lane(a, guard);

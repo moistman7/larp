@@ -624,6 +624,19 @@ pub(crate) struct CopyUp {
     pub(crate) len: u64,
 }
 
+/// The bytes of [`Host::zeros`].
+pub(crate) const ZEROS_LEN: u64 = 1 << 16;
+
+/// The copies from [`Host::zeros`] that fill `tail` bytes from offset `len`
+/// of a buffer with zeros: where in the buffer, and how many bytes, each
+/// [`ZEROS_LEN`] at most. None for no tail.
+pub(crate) fn zero_pieces(len: u64, tail: u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..tail.div_ceil(ZEROS_LEN)).map(move |i| {
+        let done = i * ZEROS_LEN;
+        (len + done, (tail - done).min(ZEROS_LEN))
+    })
+}
+
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
 /// touch joined.
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
@@ -976,6 +989,19 @@ mod oversized_generation_tests {
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
+
+    /// A tail's zeros come in pieces of the zeros' size at most, end to
+    /// end from the upload's end, all of the tail and nothing past it.
+    #[test]
+    fn zero_pieces_cover_the_tail_and_nothing_else() {
+        assert_eq!(zero_pieces(1024, 0).count(), 0);
+        assert_eq!(zero_pieces(1024, 64_512).collect::<Vec<_>>(), [(1024, 64_512)]);
+        assert_eq!(zero_pieces(0, ZEROS_LEN).collect::<Vec<_>>(), [(0, ZEROS_LEN)]);
+        assert_eq!(
+            zero_pieces(100, 2 * ZEROS_LEN + 7).collect::<Vec<_>>(),
+            [(100, ZEROS_LEN), (100 + ZEROS_LEN, ZEROS_LEN), (100 + 2 * ZEROS_LEN, 7)]
+        );
+    }
 
     #[test]
     fn repeated_copy_spans_keep_the_last_input_index() {
@@ -1357,7 +1383,12 @@ pub(crate) fn d3d12_debug_on() -> bool {
 /// only with the debug layer on ([`d3d12_debug_on`]). Read once per run.
 pub(crate) fn d3d12_gbv_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| d3d12_debug_on() && larp_core::switch::on("LARP_D3D12_GBV"))
+    *ON.get_or_init(|| {
+        // Read `LARP_D3D12_GBV` first: behind `&&` it was never read (and
+        // never warned on an unknown word) when the debug layer was off.
+        let gbv = larp_core::switch::on("LARP_D3D12_GBV");
+        d3d12_debug_on() && gbv
+    })
 }
 
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
@@ -2340,12 +2371,23 @@ fn busy_text(busy: Option<f64>) -> String {
     }
 }
 
-/// Of the preparing: title memory copies (microseconds, bytes), since the
-/// last frame-rate line.
+/// Of the preparing: title memory copies (nanoseconds, bytes), since the
+/// last frame-rate line. Nanoseconds: most copies' refreshes find nothing
+/// written and take well under a microsecond, so a sum of whole
+/// microseconds read 0.0 ms on every line.
 pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+
+/// Adds a wide flush's wall time to `counter`. A wide flush's jobs do not
+/// write this counter at all (their own nanoseconds go nowhere; only the
+/// flush's wall time counts), so an overlapping flush's increments and a
+/// frame-line swap to 0 in between are left alone: the flush adds
+/// exactly `wall`, once.
+fn count_wide_wall(counter: &std::sync::atomic::AtomicU64, wall: u64) {
+    counter.fetch_add(wall, Ordering::Relaxed);
+}
 
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
@@ -2637,10 +2679,20 @@ pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
         Ok(host) => {
-            require_shader_caps(&host.device);
-            require_ray_queries(&host.device);
-            note_native_16bit(&host.device);
-            Some(host)
+            // Shader capabilities first: a card refused for them is not
+            // told that `LARP_ALLOW_NO_RT` bypasses the ray-tracing check.
+            let verdict =
+                require_shader_caps(&host.device).and_then(|()| require_ray_queries(&host.device));
+            match verdict {
+                Ok(()) => {
+                    note_native_16bit(&host.device);
+                    Some(host)
+                }
+                Err(refusal) => {
+                    refuse_unsupported_gpu(&refusal);
+                    None
+                }
+            }
         }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
@@ -2821,14 +2873,16 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
     )
 }
 
-/// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
-/// (SM 6.6), before `require_ray_queries` runs so cards without these
-/// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
-fn require_shader_caps(device: &ID3D12Device) {
+/// Refuses a host device missing `SV_Barycentrics` or mesh shaders (SM 6.6):
+/// `Err` is the refusal's text, and `host()` stops the run
+/// ([`refuse_unsupported_gpu`]). Runs before `require_ray_queries`, so cards
+/// without these capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass
+/// them.
+fn require_shader_caps(device: &ID3D12Device) -> Result<(), String> {
     let barycentrics = barycentrics_supported(device);
     let mesh_shaders = mesh_shaders_supported(device);
     match required_shader_caps(barycentrics, mesh_shaders) {
-        RequiredShaderCaps::Supported => {}
+        RequiredShaderCaps::Supported => Ok(()),
         RequiredShaderCaps::Unknown {
             barycentrics_unknown,
             mesh_shaders_unknown,
@@ -2837,23 +2891,41 @@ fn require_shader_caps(device: &ID3D12Device) {
                 "host device: {} support could not be read; continuing without startup refusal",
                 shader_cap_names(barycentrics_unknown, mesh_shaders_unknown),
             );
+            Ok(())
         }
         RequiredShaderCaps::Refused {
             missing_barycentrics,
             missing_mesh_shaders,
-        } => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!(
-                "{}",
-                shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
-            );
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device missing required shader capabilities");
-            }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
-        }
+        } => Err(shader_caps_refusal(
+            missing_barycentrics,
+            missing_mesh_shaders,
+            on_wine(),
+        )),
     }
+}
+
+/// Stops the run on a host device larp refuses, with `refusal` logged and
+/// exit code [`EXIT_UNSUPPORTED_GPU`]. larp-gpu's own test binary is not
+/// stopped: it prints `refusal` and returns, `host()` keeps no device, and
+/// the tests that need one skip. Runs inside `host()`'s initialization,
+/// which `extern "system"` methods reach, so a refusal returns rather than
+/// panics.
+fn refuse_unsupported_gpu(refusal: &str) {
+    if cfg!(test) {
+        eprintln!("{refusal}\nhost device refused: tests that need it skip");
+        return;
+    }
+    // The log is the process' stderr, so this one line reaches both.
+    tracing::error!("{refusal}");
+    std::process::exit(EXIT_UNSUPPORTED_GPU);
+}
+
+/// In larp-gpu's test binary a refusal returns instead of panicking or
+/// ending the process.
+#[cfg(test)]
+#[test]
+fn a_refusal_in_the_test_binary_returns() {
+    refuse_unsupported_gpu("host device: unsupported GPU (this test's own refusal)");
 }
 
 #[cfg(test)]
@@ -3040,12 +3112,13 @@ fn ray_queries_partial(wine: bool) -> String {
     )
 }
 
-/// Stops the run on a host device with no ray tracing, unless
-/// `LARP_ALLOW_NO_RT` allows it: the title's ray-traced work would otherwise
-/// be dropped and the title led into a stall or crash. Warns at tier 1.0 or
-/// when the tier can't be read. `create()` has one caller, `host()`, which
-/// runs this; larp_shader's `Host` makes its own device and is not checked.
-fn require_ray_queries(device: &ID3D12Device) {
+/// Refuses a host device with no ray tracing, unless `LARP_ALLOW_NO_RT`
+/// allows it: the title's ray-traced work would otherwise be dropped and the
+/// title led into a stall or crash. `Err` is the refusal's text, and `host()`
+/// stops the run ([`refuse_unsupported_gpu`]). Warns at tier 1.0 or when the
+/// tier can't be read. `create()` has one caller, `host()`, which runs this;
+/// larp_shader's `Host` makes its own device and is not checked.
+fn require_ray_queries(device: &ID3D12Device) -> Result<(), String> {
     let tier = raytracing_tier(device);
     let wine = on_wine();
     match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
@@ -3059,16 +3132,9 @@ fn require_ray_queries(device: &ID3D12Device) {
             "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off and its work is \
              dropped; expect stalls or a crash in 3D scenes"
         ),
-        RayQueries::Refused => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device below DXR tier 1.0");
-            }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
-        }
+        RayQueries::Refused => return Err(ray_queries_refusal(tier.unwrap_or(0), wine)),
     }
+    Ok(())
 }
 
 /// The process' exit code for a GPU without ray tracing (not 3: that is
@@ -4474,7 +4540,11 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || larp_core::switch::on("LARP_NAME_OBJECTS")
+        // Read `LARP_NAME_OBJECTS` first: behind `||` it was never read
+        // (and never warned on an unknown word) when `dred_on` or Aftermath
+        // already named objects.
+        let named = larp_core::switch::on("LARP_NAME_OBJECTS");
+        dred_on() || aftermath_wanted() || named
     })
 }
 
@@ -8568,15 +8638,23 @@ impl Host {
                     len: c.len,
                 });
             }
+            let zeros = self.zeros();
             for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                 copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                    class,
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
                     at: 0,
                     len: send.len,
                 });
+                // (A copy has a tail to fill only where there are zeros.)
+                if let Some(zeros) = zeros {
+                    for (at, len) in zero_pieces(send.len, send.tail) {
+                        copies.push(CopyRef { class, to: &send.copy.buffer, from: zeros, offset: 0, at, len });
+                    }
+                }
             }
             if let Some((ref queued, ref buffer)) = heap {
                 for q in queued {
@@ -8680,17 +8758,26 @@ impl Host {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+            let zeros = self.zeros();
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(up.len());
+            for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                copies.push(CopyUp {
+                    class,
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
                     at: 0,
                     len: send.len,
-                })
-                .collect();
+                });
+                // (A copy has a tail to fill only where there are zeros.)
+                if let Some(zeros) = zeros {
+                    for (at, len) in zero_pieces(send.len, send.tail) {
+                        let (to, from) = (send.copy.buffer.clone(), zeros.clone());
+                        copies.push(CopyUp { class, to, from, offset: 0, at, len });
+                    }
+                }
+            }
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -14050,7 +14137,10 @@ impl HostList {
             // of a run's 2.3% of the submitting thread in the clock.
             let started = matches!(step, Step::Copy(..) | Step::Fill(..) | Step::Run(_) | Step::Host(_) | Step::HostRead(..))
                 .then(std::time::Instant::now);
-            let since = || started.map_or(0, |s| s.elapsed().as_micros() as u64);
+            let since = || started.map_or(0, |s| s.elapsed().as_nanos() as u64);
+            // A copy step's flush of the pending refreshes (`Batch::flush`),
+            // which counts its own time: left out of the step's.
+            let mut flushed = 0;
             let copied = match step {
                 &Step::Copy(dst, src, len, made) => {
                     #[cfg(feature = "diagnostics")]
@@ -14078,7 +14168,9 @@ impl HostList {
                         crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
                         continue;
                     }
+                    let flush = std::time::Instant::now();
                     batch.title_written();
+                    flushed = flush.elapsed().as_nanos() as u64;
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
                     let read = crate::safecopy::step();
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
@@ -14193,7 +14285,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
-                        add(C::RunUs, since());
+                        add(C::RunUs, since() / 1_000);
                     }
                     continue;
                 }
@@ -14219,7 +14311,7 @@ impl HostList {
                     continue;
                 }
             };
-            PREPARING[0].fetch_add(since(), Ordering::Relaxed);
+            PREPARING[0].fetch_add(since().saturating_sub(flushed), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         had_deferred
@@ -14346,12 +14438,17 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        Self::update(gathered);
+        PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
     }
 
-    /// Brings what was gathered for a copy up to date, timed.
-    fn update(gathered: Gathered) {
+    /// Brings what was gathered for a copy up to date, timed. Returns the
+    /// nanoseconds it took, for the caller to count: the small flush adds
+    /// them, a wide flush discards them and counts its wall time instead
+    /// (see [`count_wide_wall`]), so this never writes `PREPARING[0]`
+    /// itself. The bytes copied still go in `PREPARING[1]`.
+    fn update(gathered: Gathered) -> u64 {
         let Gathered { shadow, from, to, .. } = &gathered;
+        let mut took_ns = 0u64;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
             // Why it asks (`crate::askwhy`).
@@ -14363,22 +14460,24 @@ impl Batch {
             }
             let started = std::time::Instant::now();
             let copied = shadow.update(*from, to - from);
-            let us = started.elapsed().as_micros() as u64;
+            let took = started.elapsed();
+            #[cfg(feature = "diagnostics")]
+            let us = took.as_micros() as u64;
             #[cfg(feature = "diagnostics")]
             if why {
                 crate::askwhy::end(shadow, *from, *to, &gathered.members, crate::askwhy::Unit::Update);
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::range(*from, to - from, us, 0);
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
+            took_ns += took.as_nanos() as u64;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         if !gathered.exact.is_empty() {
             let started = std::time::Instant::now();
             let (ranges, copied, busy) = shadow.take_exact(&gathered.exact);
-            let us = started.elapsed().as_micros() as u64;
+            let took = started.elapsed();
             #[cfg(feature = "diagnostics")]
-            crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, us);
+            crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, took.as_micros() as u64);
             #[cfg(not(feature = "diagnostics"))]
             let _ = (ranges, busy);
             #[cfg(feature = "diagnostics")]
@@ -14387,9 +14486,10 @@ impl Batch {
                 let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
                 crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
             }
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
+            took_ns += took.as_nanos() as u64;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        took_ns
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -14418,16 +14518,19 @@ impl Batch {
                 .map(|r| (r.from, r.to))
                 .collect();
             crate::watch::ask_ahead(&ranges);
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            PREPARING[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
-            let before = PREPARING[0].load(Ordering::Relaxed);
             // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
-            // and the submitting thread's own share.
+            // and the submitting thread's own share. The jobs' own
+            // nanoseconds are discarded (`update` returns them; a wide
+            // flush counts only its wall time, added once below through
+            // [`count_wide_wall`]), so overlapping flushes cannot rewrite
+            // each other's increments in `PREPARING[0]`.
             let me = std::thread::current().id();
             let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
             let n = self.refreshes.len() as u64;
@@ -14438,7 +14541,7 @@ impl Batch {
                     let times = times.clone();
                     Box::new(move || {
                         let at = std::time::Instant::now();
-                        Self::update(gathered);
+                        let _ = Self::update(gathered);
                         let us = at.elapsed().as_micros() as u64;
                         times[0].fetch_add(us, Ordering::Relaxed);
                         times[1].fetch_max(us, Ordering::Relaxed);
@@ -14456,11 +14559,10 @@ impl Batch {
             {
                 WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
             }
-            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+            count_wide_wall(&PREPARING[0], started.elapsed().as_nanos() as u64);
         } else {
             for gathered in self.refreshes.drain(..) {
-                Self::update(gathered);
+                PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
             }
         }
         if ahead {
@@ -15511,7 +15613,7 @@ impl Plots {
         larp_tracy::plot!("submissions", d[3]);
         larp_tracy::plot!("submissions: preparing ms", d[4] / 1e3);
         larp_tracy::plot!("submissions: waiting for the card ms", d[5] / 1e3);
-        larp_tracy::plot!("copies ms", d[6] / 1e3);
+        larp_tracy::plot!("copies ms", d[6] / 1e6);
         larp_tracy::plot!("copies MB", d[7] / 1e6);
         larp_tracy::plot!("copying back ms", d[8] / 1e3);
         larp_tracy::plot!("copying back MB", d[9] / 1e6);
@@ -15689,10 +15791,7 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
-        let [copy_ms, copy_mb] = [0, 1].map(|i| {
-            let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-        });
+        let [copy_ms, copy_mb] = [0, 1].map(|i| PREPARING[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
@@ -16087,6 +16186,54 @@ mod headline_tests {
         h.add(1.0, 60.0, [0.0; HEADLINE_FIGURES], None);
         assert_eq!(h.figures().3, None);
         assert!((h.figures().0 - 60.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod preparing_tests {
+    use super::count_wide_wall;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    /// Two wide flushes overlap, and the frame line swaps the counter to
+    /// 0 between their jobs finishing and their wall times being counted.
+    /// Each flush's jobs sum above or below its wall time (900 ns over
+    /// 250 ns; 40 ns under 120 ns) and that sum goes nowhere: only the
+    /// wall time is added, once, and neither flush loses or rewrites the
+    /// other's. This test pins `count_wide_wall`'s half of that: the
+    /// interleaving a snapshot-and-replace of the global counter got
+    /// wrong, where both flushes read the same `before`, so the second
+    /// replaced the first's wall time instead of adding to it.
+    #[test]
+    fn overlapping_wide_flushes_each_add_only_their_wall_time() {
+        let counter = Arc::new(AtomicU64::new(1_000));
+        // Two barriers: `jobs_done` releases the swap once both flushes
+        // have summed their jobs, `swapped` releases the wall times once
+        // the frame line has taken its snapshot.
+        let jobs_done = Arc::new(Barrier::new(3));
+        let swapped = Arc::new(Barrier::new(3));
+        let flush = |summed_ns: u64, wall: u64| {
+            let counter = counter.clone();
+            let jobs_done = jobs_done.clone();
+            let swapped = swapped.clone();
+            std::thread::spawn(move || {
+                let summed = AtomicU64::new(0);
+                summed.fetch_add(summed_ns, Ordering::Relaxed);
+                assert_eq!(summed.load(Ordering::Relaxed), summed_ns);
+                jobs_done.wait();
+                swapped.wait();
+                count_wide_wall(&counter, wall);
+            })
+        };
+        let a = flush(900, 250);
+        let b = flush(40, 120);
+        jobs_done.wait();
+        // The frame line: takes the pre-swap interval (1,000) in full.
+        assert_eq!(counter.swap(0, Ordering::Relaxed), 1_000);
+        swapped.wait();
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(counter.load(Ordering::Relaxed), 250 + 120);
     }
 }
 
@@ -18072,7 +18219,8 @@ impl Host {
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
         if let Some(p) = presenter.as_ref()
-            && !window_alive(p.hwnd)
+            // IsWindow alone can succeed for a recycled handle.
+            && (SHOWN_IN.load(Ordering::Acquire) != p.hwnd.0 as usize || !window_alive(p.hwnd))
         {
             tracing::warn!(
                 hwnd = format_args!("{:p}", p.hwnd.0),
@@ -18084,9 +18232,8 @@ impl Host {
             crate::dlssfg::before_resize();
             crate::presentq::idle();
             crate::slfg::resizing();
-            // Not the window shown in any more: until a swap chain is made
-            // for another, the helpers that read it find none.
-            SHOWN_IN.store(0, Ordering::Release);
+            // Also retire windows whose destruction we did not observe.
+            window_destroyed(p.hwnd.0);
             *presenter = None;
         }
         if presenter.is_none() {
@@ -18338,7 +18485,9 @@ impl Host {
                     Some(q) => q.copy_and_present(&self.device, &self.queues[crate::queues::GRAPHICS], &swap_back, &back, || {
                         presented(self.present_swap_chain(&p.swap_chain));
                     }),
-                    None => presented(self.present_swap_chain(&p.swap_chain)),
+                    None => {
+                        presented(self.present_swap_chain(&p.swap_chain));
+                    }
                 }
                 if streamline {
                     crate::slfg::after_present();
@@ -18347,6 +18496,11 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
+            // The meter counts the title's frames, whatever the swap chain
+            // said of this one: its per-second sums are of the work done
+            // for them, and under frame generation a frame is counted
+            // before its present is made at all. What follows the swap
+            // chain is the count of presents ([`presented`]).
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -18832,6 +18986,91 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The window the swap chain presents into, or null before there is one.
+pub fn presentation_hwnd() -> *mut std::ffi::c_void {
+    SHOWN_IN.load(Ordering::Acquire) as *mut _
+}
+
+/// Retire a presentation window on `WM_NCDESTROY`, before the next Present.
+/// A helper's destruction or a late notification for the previous window
+/// must leave the current presentation window alone.
+pub fn window_destroyed(hwnd: *mut std::ffi::c_void) {
+    clear_if_shown(&SHOWN_IN, HWND(hwnd));
+}
+
+fn clear_if_shown(shown: &std::sync::atomic::AtomicUsize, hwnd: HWND) {
+    let _ = shown.compare_exchange(hwnd.0 as usize, 0, Ordering::Release, Ordering::Relaxed);
+}
+
+/// Whether a close request targets the swap chain's window. During startup
+/// or replacement, use the same visible window the presenter would pick.
+pub fn is_title_window(hwnd: *mut std::ffi::c_void) -> bool {
+    matches_title_window(HWND(hwnd), &SHOWN_IN, title_window)
+}
+
+fn matches_title_window(
+    hwnd: HWND,
+    shown: &std::sync::atomic::AtomicUsize,
+    startup_window: impl FnOnce() -> Option<HWND>,
+) -> bool {
+    let recorded = || {
+        let raw = shown.load(Ordering::Acquire);
+        (raw != 0).then_some(HWND(raw as *mut _))
+    };
+    let target = recorded().or_else(|| {
+        let candidate = startup_window();
+        // The renderer can publish a swap chain while EnumWindows runs.
+        recorded().or(candidate)
+    });
+    target == Some(hwnd)
+}
+
+#[test]
+fn a_replacement_can_close_before_the_next_present() {
+    use std::sync::atomic::AtomicUsize;
+
+    let old = HWND(std::ptr::without_provenance_mut(1));
+    let new = HWND(std::ptr::without_provenance_mut(2));
+    let shown = AtomicUsize::new(old.0 as usize);
+
+    // A close can arrive after destruction and before Present records the replacement.
+    clear_if_shown(&shown, old);
+    assert!(matches_title_window(new, &shown, || Some(new)));
+    assert!(!matches_title_window(old, &shown, || Some(new)));
+
+    // A late cleanup of the old window cannot erase a newer publication.
+    shown.store(new.0 as usize, Ordering::Release);
+    clear_if_shown(&shown, old);
+    assert!(matches_title_window(new, &shown, || None));
+}
+
+#[test]
+fn close_follows_the_presenter_during_startup_and_window_changes() {
+    use std::sync::atomic::AtomicUsize;
+
+    // Opaque handle values. No window hierarchy or global presenter is needed.
+    let title = HWND(std::ptr::without_provenance_mut(1));
+    let other = HWND(std::ptr::without_provenance_mut(2));
+    let shown = AtomicUsize::new(0);
+    assert!(!matches_title_window(title, &shown, || None));
+    assert!(matches_title_window(title, &shown, || Some(title)));
+    assert!(!matches_title_window(other, &shown, || Some(title)));
+
+    // A newly recorded window takes priority over the startup candidate.
+    assert!(!matches_title_window(other, &shown, || {
+        shown.store(title.0 as usize, Ordering::Release);
+        Some(other)
+    }));
+    let unexpected = || panic!("a recorded HWND should skip enumeration");
+    assert!(matches_title_window(title, &shown, unexpected));
+    assert!(!matches_title_window(other, &shown, unexpected));
+    shown.store(other.0 as usize, Ordering::Release);
+    assert!(!matches_title_window(title, &shown, unexpected));
+    assert!(matches_title_window(other, &shown, unexpected));
+    shown.store(0, Ordering::Release);
+    assert!(matches_title_window(title, &shown, || Some(title)));
+}
+
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
@@ -18888,13 +19127,20 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
-/// The result of a swap chain's Present: one other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
-    if result.0 == 0 {
-        return;
+/// The result of a swap chain's Present, and whether it took the picture:
+/// only `S_OK` does. Every other result is not a shown picture, the other
+/// success codes too (`DXGI_STATUS_OCCLUDED`,
+/// `DXGI_STATUS_MODE_CHANGE_IN_PROGRESS` and the like are positive and show
+/// nothing). Only a present that took the picture is counted as one: the
+/// overlay's presents here, frame generation's by what this returns. The
+/// meter's frames and `crate::queue`'s frame index are counts of the
+/// title's frames and do not follow it. A result other than `S_OK` is said
+/// once for each result, since a swap chain that shows nothing says why
+/// only there.
+pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
+    if took(result) {
+        crate::overlay::perf::presented();
+        return true;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -18905,6 +19151,34 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             message = %result.message(),
             "swap chain: Present did not plainly succeed (said once per result)"
         );
+    }
+    false
+}
+
+/// Whether a Present with this result took the picture ([`presented`]).
+fn took(result: windows::core::HRESULT) -> bool {
+    result.0 == 0
+}
+
+#[cfg(test)]
+mod present_count_tests {
+    use super::{presented, took};
+    use windows::core::HRESULT;
+
+    #[test]
+    fn only_a_present_the_swap_chain_took_is_counted() {
+        // DXGI_STATUS_OCCLUDED and DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+        // (success codes that showed nothing) and DXGI_ERROR_DEVICE_REMOVED.
+        // The count itself is the process's, which another test may raise:
+        // it is read only where it has to have grown.
+        for refused in [HRESULT(0x087A_0001), HRESULT(0x087A_0008), HRESULT(0x887A_0005_u32 as i32)] {
+            assert!(!took(refused));
+            assert!(!presented(refused));
+        }
+        assert!(took(HRESULT(0)));
+        let before = crate::overlay::perf::presents();
+        assert!(presented(HRESULT(0)));
+        assert!(crate::overlay::perf::presents() > before);
     }
 }
 
@@ -19341,6 +19615,21 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// [`ZEROS_LEN`] bytes of zeros in the card's memory, for copies to
+    /// take zeros from (`crate::shadow::OwnedSend::tail`): a committed
+    /// buffer as the system made it, which nothing writes. Made at the
+    /// first call, for the run; none if it could not be made then.
+    pub(crate) fn zeros(&self) -> Option<&'static ID3D12Resource> {
+        static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+        ZEROS
+            .get_or_init(|| {
+                let zeros = self.uav_buffer(Pool::Copies, ZEROS_LEN)?;
+                name(&zeros, || "zeros for copies' tails".to_owned());
+                Some(zeros)
+            })
+            .as_ref()
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
@@ -19844,8 +20133,15 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_NCDESTROY {
+        window_destroyed(hwnd.0);
+    }
     if handle_presenter_window_proc(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(0);
+        // A handled WM_SETCURSOR must return TRUE to stop child-window fallback.
+        return LRESULT(isize::from(message == WM_SETCURSOR));
+    }
+    if erase_background(hwnd.0, message, wparam.0) {
+        return LRESULT(1);
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -19968,6 +20264,45 @@ fn report_key_switch(switched: Option<&fn(bool)>) {
     if let Some(switched) = switched {
         switched(borderless);
     }
+}
+
+/// For the procedure of a window the picture may be shown in (the title's,
+/// through `larp-hle`, or ours), before anything else sees `message`: true
+/// if it is `WM_ERASEBKGND`, which is then answered here and goes no
+/// further (the procedure returns 1, erased). The client area is filled
+/// black in the device context the message names; without a usable
+/// context or client rectangle nothing is erased and this is false.
+///
+/// The default procedure erases with the class's brush, and a title's
+/// class may name `COLOR_WINDOW + 1`, white in the light theme. The window
+/// is erased whenever part of it is uncovered again, as when Alt+Tab
+/// brings it back, and what the brush paints can show until the swap
+/// chain's next picture: SDR white over an HDR10 picture, most visible
+/// where the title presents slowly, as on its pause screen.
+pub fn erase_background(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize) -> bool {
+    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, FillRect, GetStockObject, HBRUSH, HDC};
+    if message != WM_ERASEBKGND {
+        return false;
+    }
+    let hdc = HDC(wparam as *mut std::ffi::c_void);
+    let mut client = RECT::default();
+    // SAFETY: the device context and window the system named for this
+    // message, on the window's thread; a stock brush, never deleted.
+    unsafe {
+        if hdc.is_invalid() || GetClientRect(HWND(hwnd), &mut client).is_err() {
+            return false;
+        }
+        FillRect(hdc, &client, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(
+            hwnd = format_args!("{hwnd:p}"),
+            shown_in = hwnd as usize == SHOWN_IN.load(Ordering::Acquire),
+            "window: background erased black, not with its class's brush (first 8 said)"
+        );
+    }
+    true
 }
 
 /// How a window was before [`switch_borderless`] made it cover its monitor.
@@ -20159,11 +20494,14 @@ mod presenter_window_proc_tests {
     use std::sync::atomic::Ordering;
 
     use super::{
-        HWND, LPARAM, LRESULT, SC_KEYMENU, SC_RESTORE, SHOWN_IN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-        WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WPARAM, WindowMessageHandler,
-        dispatch_presenter_message, handle_presenter_window_proc, on_presenter_message,
-        window_proc,
+        CreateWindowExW, DestroyWindow, GA_ROOT, GetAncestor, GetParent, HWND, LPARAM, LRESULT,
+        SC_KEYMENU, SC_RESTORE, SHOWN_IN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_LBUTTONDOWN,
+        WM_MOUSEMOVE, WM_SETCURSOR, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WPARAM, WS_CHILD,
+        WS_OVERLAPPED, WS_POPUP, WindowMessageHandler, dispatch_presenter_message,
+        handle_presenter_window_proc, is_title_window, on_presenter_message, presentation_hwnd,
+        window_destroyed, window_proc,
     };
+    use windows::core::w;
 
     static PRESENTER_TEST_LOCK: Mutex<()> = Mutex::new(());
     static RECORDED: Mutex<Vec<(usize, u32, usize, isize)>> = Mutex::new(Vec::new());
@@ -20173,7 +20511,7 @@ mod presenter_window_proc_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((hwnd as usize, message, wparam, lparam));
-        message == WM_LBUTTONDOWN
+        matches!(message, WM_LBUTTONDOWN | WM_SETCURSOR)
     }
 
     struct RestoreGuard {
@@ -20226,6 +20564,15 @@ mod presenter_window_proc_tests {
                 (0x5050, WM_LBUTTONDOWN, 0x33, 0x44),
                 (0x5050, WM_MOUSEMOVE, 0x55, 0x66),
             ]
+        );
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        // A child asks its parent to set the cursor. Returning FALSE would
+        // let DefWindowProc restore the child's class cursor over our choice.
+        let hit_client = LPARAM(super::HTCLIENT as isize);
+        assert_eq!(
+            window_proc(HWND(fake_hwnd), WM_SETCURSOR, WPARAM(0x6060), hit_client),
+            LRESULT(1)
         );
         RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 
@@ -20287,9 +20634,116 @@ mod presenter_window_proc_tests {
         assert!(!dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
         assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
+
+    /// A real window of the predefined STATIC class, destroyed on drop.
+    struct RealWindow(HWND);
+
+    impl RealWindow {
+        fn new(parent: Option<HWND>, style: WINDOW_STYLE) -> Self {
+            // SAFETY: a predefined class and NUL-terminated names; `parent`
+            // is null or a live window owned by the test; no menu or data.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("larp close target test"),
+                    style,
+                    0,
+                    0,
+                    1,
+                    1,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create a real test window");
+            Self(hwnd)
+        }
+    }
+
+    impl Drop for RealWindow {
+        fn drop(&mut self) {
+            // SAFETY: this test's own live window, destroyed once; children
+            // are declared after their parents, so they drop first.
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    /// Real HWNDs through the recorded presentation window: publishing one
+    /// in `SHOWN_IN` makes only it the close target, `window_destroyed`
+    /// retires only that exact handle, and a late destroy notification for
+    /// a replaced window cannot clear its replacement. (The opaque-handle
+    /// tests above cover `matches_title_window` itself; this covers the
+    /// same predicate against User32 windows.)
+    #[test]
+    fn recorded_real_hwnd_is_the_only_close_target_and_survives_late_destroy() {
+        let _lock = PRESENTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let owner = RealWindow::new(None, WS_OVERLAPPED);
+        let presentation = RealWindow::new(Some(owner.0), WS_POPUP); // owned top-level
+        let helper = RealWindow::new(Some(owner.0), WS_POPUP); // owned top-level helper
+        let unrelated = RealWindow::new(None, WS_OVERLAPPED); // unrelated top-level
+        let child = RealWindow::new(Some(owner.0), WS_CHILD);
+        let replacement = RealWindow::new(None, WS_OVERLAPPED);
+
+        // The windows are the categories they claim to be. SAFETY: all are
+        // live; these only read User32 parentage.
+        unsafe {
+            assert_eq!(GetParent(presentation.0).expect("owned window has a parent"), owner.0);
+            assert_eq!(GetParent(child.0).expect("child has a parent"), owner.0);
+            assert_eq!(GetAncestor(presentation.0, GA_ROOT), presentation.0);
+            assert_eq!(GetAncestor(helper.0, GA_ROOT), helper.0);
+            assert_eq!(GetAncestor(unrelated.0, GA_ROOT), unrelated.0);
+            assert_eq!(GetAncestor(replacement.0, GA_ROOT), replacement.0);
+            assert_eq!(GetAncestor(child.0, GA_ROOT), owner.0);
+        }
+
+        let prev_shown_in = SHOWN_IN.load(Ordering::Acquire);
+        SHOWN_IN.store(presentation.0.0 as usize, Ordering::Release);
+        // Restores the previous recording even if an assertion panics.
+        let _restore_shown_in = ShownInGuard(prev_shown_in);
+
+        // Only the recorded presentation window is the close target.
+        assert_eq!(presentation_hwnd(), presentation.0.0);
+        assert!(is_title_window(presentation.0.0));
+        assert!(!is_title_window(helper.0.0));
+        assert!(!is_title_window(unrelated.0.0));
+        assert!(!is_title_window(child.0.0));
+        assert!(!is_title_window(owner.0.0));
+
+        // A helper's destruction does not retire the presentation window.
+        window_destroyed(helper.0.0);
+        assert_eq!(presentation_hwnd(), presentation.0.0);
+        assert!(is_title_window(presentation.0.0));
+
+        // The presentation window's own destruction does.
+        window_destroyed(presentation.0.0);
+        assert!(presentation_hwnd().is_null());
+
+        // A replacement is published; the old window's late destroy
+        // notification must not clear it.
+        SHOWN_IN.store(replacement.0.0 as usize, Ordering::Release);
+        assert!(is_title_window(replacement.0.0));
+        assert!(!is_title_window(presentation.0.0));
+        window_destroyed(presentation.0.0);
+        assert_eq!(presentation_hwnd(), replacement.0.0);
+        assert!(is_title_window(replacement.0.0));
+        assert!(!is_title_window(presentation.0.0));
+    }
+
+    struct ShownInGuard(usize);
+
+    impl Drop for ShownInGuard {
+        fn drop(&mut self) {
+            SHOWN_IN.store(self.0, Ordering::Release);
+        }
+    }
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
@@ -20300,6 +20754,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             hInstance: instance.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         };
         RegisterClassExW(&class);
@@ -20324,6 +20779,61 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             Some(instance.into()),
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod erase_tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetPixel, GetStockObject, PatBlt, ReleaseDC, SelectObject, WHITENESS,
+    };
+
+    #[test]
+    fn erase_background_answers_only_its_message_and_fills_black() {
+        let hwnd = make_window(64, 48).expect("a window");
+        // SAFETY: the test's own window, a memory device context, all
+        // released before the test ends.
+        unsafe {
+            assert_eq!(
+                GetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND),
+                GetStockObject(BLACK_BRUSH).0 as usize,
+                "the layer's own window class erases black"
+            );
+            let screen = GetDC(Some(hwnd));
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 64, 48);
+            let old = SelectObject(dc, bitmap.into());
+            assert!(PatBlt(dc, 0, 0, 64, 48, WHITENESS).as_bool());
+            assert!(!erase_background(hwnd.0, WM_PAINT, dc.0 as usize));
+            assert!(
+                !erase_background(hwnd.0, WM_ERASEBKGND, 0),
+                "no device context: nothing erased"
+            );
+            assert_ne!(
+                GetPixel(dc, 4, 4).0,
+                0,
+                "other messages leave the surface alone"
+            );
+            assert!(erase_background(hwnd.0, WM_ERASEBKGND, dc.0 as usize));
+            assert_eq!(GetPixel(dc, 4, 4).0, 0, "erased black");
+            assert!(PatBlt(dc, 0, 0, 64, 48, WHITENESS).as_bool());
+            assert_eq!(
+                SendMessageW(hwnd, WM_ERASEBKGND, Some(WPARAM(dc.0 as usize)), None),
+                LRESULT(1)
+            );
+            assert_eq!(
+                GetPixel(dc, 4, 4).0,
+                0,
+                "the layer's window procedure erases black"
+            );
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            ReleaseDC(Some(hwnd), screen);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }
 
@@ -21750,17 +22260,34 @@ mod dred_mark_tests {
 
 #[cfg(test)]
 mod switch_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::span::{Attributes, Id, Record};
+
     /// Set in the process [`child`] starts, to what that process expects
-    /// the switches to read as: `on` or `off`.
-    const EXPECT: &str = "LARP_SWITCH_TEST_EXPECT";
+    /// each switch to read as: `on` or `off`.
+    const EXPECT_DRED: &str = "LARP_SWITCH_TEST_EXPECT_DRED";
+    const EXPECT_NAMES: &str = "LARP_SWITCH_TEST_EXPECT_NAMES";
 
-    /// The switches under test: read once per process, so each value is
-    /// tried in a process of its own.
-    const SWITCHES: [&str; 2] = ["LARP_D3D12_DRED", "LARP_NAME_OBJECTS"];
+    /// Set in the process [`child_warn`] starts, to the case it runs:
+    /// `names` or `gbv`.
+    const WARN_CASE: &str = "LARP_SWITCH_TEST_WARN_CASE";
 
-    /// Starts this test binary again for this test, with every switch set to
-    /// `value`, and returns what it printed if it passed.
-    fn child(value: &str, expect: &str) -> Result<(), String> {
+    /// Starts this test binary again for this test, with `LARP_D3D12_DRED`
+    /// set to `dred` and `LARP_NAME_OBJECTS` to `name` (each read once per
+    /// process, so each value is tried in a process of its own), expecting
+    /// `dred_on` and `names_on` to read as `expect_dred` and
+    /// `expect_names`, and returns what it printed if it passed.
+    ///
+    /// The two switches are forced independently: with both set to the
+    /// same value, `names_on` read `on` from `dred_on` alone and never
+    /// proved `LARP_NAME_OBJECTS` was read.
+    fn child(
+        dred: &str,
+        name: &str,
+        expect_dred: &str,
+        expect_names: &str,
+    ) -> Result<(), String> {
         let mut command =
             std::process::Command::new(std::env::current_exe().expect("this test binary"));
         command
@@ -21769,9 +22296,143 @@ mod switch_tests {
                 "host::switch_tests::set_switches_read_by_their_words",
                 "--test-threads=1",
             ])
-            .env(EXPECT, expect);
-        for name in SWITCHES {
-            command.env(name, value);
+            .env(EXPECT_DRED, expect_dred)
+            .env(EXPECT_NAMES, expect_names)
+            .env_remove(WARN_CASE)
+            .env("LARP_D3D12_DRED", dred)
+            .env("LARP_NAME_OBJECTS", name);
+        let out = command.output().expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// `=0`, `off`, `false`, `no` and an empty value leave a switch off,
+    /// as unset does, where they once turned them on for any value; `=1`
+    /// and `on` turn them on. Each switch is tried with the other forced
+    /// off, so `LARP_NAME_OBJECTS=on` is proved with `LARP_D3D12_DRED`
+    /// off -- `names_on` cannot borrow its `on` from `dred_on`.
+    #[test]
+    fn set_switches_read_by_their_words() {
+        match (
+            std::env::var(EXPECT_DRED).as_deref(),
+            std::env::var(EXPECT_NAMES).as_deref(),
+        ) {
+            (Ok(dred), Ok(names)) => {
+                let want = |expect: &str| match expect {
+                    "on" => true,
+                    "off" => false,
+                    other => panic!("expect is {other:?}"),
+                };
+                assert_eq!(super::dred_on(), want(dred), "LARP_D3D12_DRED");
+                assert_eq!(super::names_on(), want(names), "LARP_NAME_OBJECTS");
+            }
+            (Err(_), Err(_)) => {
+                for value in ["0", "off", "false", "no", ""] {
+                    child(value, "0", "off", "off").unwrap_or_else(|said| {
+                        panic!("LARP_D3D12_DRED={value:?} (LARP_NAME_OBJECTS=0) not off:\n{said}")
+                    });
+                    child("0", value, "off", "off").unwrap_or_else(|said| {
+                        panic!("LARP_NAME_OBJECTS={value:?} (LARP_D3D12_DRED=0) not off:\n{said}")
+                    });
+                }
+                for value in ["1", "on"] {
+                    // Names on through DRED alone (NAME_OBJECTS off).
+                    child(value, "0", "on", "on").unwrap_or_else(|said| {
+                        panic!("LARP_D3D12_DRED={value:?} (LARP_NAME_OBJECTS=0) not on:\n{said}")
+                    });
+                    // Names on through NAME_OBJECTS alone (DRED off): the
+                    // case two equal values could not discriminate.
+                    child("0", value, "off", "on").unwrap_or_else(|said| {
+                        panic!("LARP_NAME_OBJECTS={value:?} (LARP_D3D12_DRED=0) not on:\n{said}")
+                    });
+                }
+            }
+            _ => panic!("only one of {EXPECT_DRED}, {EXPECT_NAMES} is set"),
+        }
+    }
+
+    /// Keeps every line logged at warning level or above, as `Lines` in
+    /// `meter_tests` keeps a thread's: a test binary installs no other
+    /// subscriber, so a switch's unknown-word warning is otherwise
+    /// unobserved there.
+    struct WarnLines(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for WarnLines {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(text.0);
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// Runs `read` with [`WarnLines`] as the subscriber, returning its
+    /// result and every warning it logged.
+    fn warned(read: impl FnOnce() -> bool) -> (bool, Vec<String>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let got = tracing::subscriber::with_default(WarnLines(lines.clone()), read);
+        let lines = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (got, lines)
+    }
+
+    /// Starts this test binary again for the warn test, with the case's
+    /// switches set so an earlier operand decides the answer (see
+    /// [`unknown_words_warn_even_when_another_switch_decides`]), and
+    /// returns what it printed if it passed.
+    fn child_warn(case: &str) -> Result<(), String> {
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        command
+            .args([
+                "--exact",
+                "host::switch_tests::unknown_words_warn_even_when_another_switch_decides",
+                "--test-threads=1",
+            ])
+            .env(WARN_CASE, case)
+            .env_remove(EXPECT_DRED)
+            .env_remove(EXPECT_NAMES);
+        match case {
+            "names" => {
+                command.env("LARP_D3D12_DRED", "1").env("LARP_NAME_OBJECTS", "banana");
+            }
+            "gbv" => {
+                command.env("LARP_D3D12_DEBUG", "0").env("LARP_D3D12_GBV", "banana");
+            }
+            other => panic!("warn case is {other:?}"),
         }
         let out = command.output().expect("the test binary started again");
         let said = format!(
@@ -21787,29 +22448,41 @@ mod switch_tests {
         }
     }
 
-    /// `=0`, `off`, `false`, `no` and an empty value leave the switches
-    /// off, as unset does, where they once turned them on for any value;
-    /// `=1` and `on` turn them on.
+    /// An unknown switch word reads as on, with a warning -- even when an
+    /// earlier operand already decides the answer the switch feeds:
+    /// `LARP_NAME_OBJECTS` behind `dred_on` in `names_on`, and
+    /// `LARP_D3D12_GBV` behind `d3d12_debug_on` in `d3d12_gbv_on`. Behind
+    /// `||`/`&&` those reads never happened, so no warning was logged.
     #[test]
-    fn set_switches_read_by_their_words() {
-        match std::env::var(EXPECT).as_deref() {
-            Ok("on") => {
-                assert!(super::dred_on(), "LARP_D3D12_DRED");
-                assert!(super::names_on(), "LARP_NAME_OBJECTS");
+    fn unknown_words_warn_even_when_another_switch_decides() {
+        let warned_unknown =
+            |lines: &[String], name: &str| {
+                lines
+                    .iter()
+                    .any(|line| line.contains(name) && line.contains("is not a switch word"))
+            };
+        match std::env::var(WARN_CASE).as_deref() {
+            Ok("names") => {
+                let (names, lines) = warned(super::names_on);
+                assert!(names, "LARP_NAME_OBJECTS=banana reads as on (DRED=1 names in any case)");
+                assert!(
+                    warned_unknown(&lines, "LARP_NAME_OBJECTS"),
+                    "LARP_NAME_OBJECTS unknown word warned: {lines:?}"
+                );
             }
-            Ok("off") => {
-                assert!(!super::dred_on(), "LARP_D3D12_DRED");
-                assert!(!super::names_on(), "LARP_NAME_OBJECTS");
+            Ok("gbv") => {
+                let (gbv, lines) = warned(super::d3d12_gbv_on);
+                assert!(!gbv, "LARP_D3D12_GBV gates behind LARP_D3D12_DEBUG=0");
+                assert!(
+                    warned_unknown(&lines, "LARP_D3D12_GBV"),
+                    "LARP_D3D12_GBV unknown word warned: {lines:?}"
+                );
             }
-            Ok(other) => panic!("{EXPECT} is {other:?}"),
+            Ok(other) => panic!("{WARN_CASE} is {other:?}"),
             Err(_) => {
-                for value in ["0", "off", "false", "no", ""] {
-                    child(value, "off")
-                        .unwrap_or_else(|said| panic!("{value:?} did not read as off:\n{said}"));
-                }
-                for value in ["1", "on"] {
-                    child(value, "on")
-                        .unwrap_or_else(|said| panic!("{value:?} did not read as on:\n{said}"));
+                for case in ["names", "gbv"] {
+                    child_warn(case)
+                        .unwrap_or_else(|said| panic!("{case} unknown word did not warn:\n{said}"));
                 }
             }
         }

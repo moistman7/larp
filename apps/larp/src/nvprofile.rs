@@ -449,8 +449,27 @@ fn describe(value: Option<u32>) -> String {
 pub fn status(extra: &[String]) -> Result<()> {
     let names = status_names(&own_path()?, extra)?;
     let drs = Drs::open()?;
-    for exe in names {
-        drs.report_heap(&exe, None)?;
+    report_each(&names, |exe| drs.report_heap(exe, None).map(drop), |row| println!("{row}"))
+}
+
+/// Runs `report` for every exe of `larp nv-profile --status`. A query that
+/// fails for one exe becomes that exe's row and the loop moves on, so the
+/// driver refusing one answer does not hide the exes after it. The command
+/// still fails if any query failed, so scripts keep a non-zero exit.
+fn report_each(
+    exes: &[String],
+    mut report: impl FnMut(&str) -> Result<()>,
+    mut emit: impl FnMut(&str),
+) -> Result<()> {
+    let mut failed = 0usize;
+    for exe in exes {
+        if let Err(problem) = report(exe) {
+            failed += 1;
+            emit(&format!("{exe}: could not be read ({problem})"));
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} profile queries failed", exes.len());
     }
     Ok(())
 }
@@ -599,5 +618,63 @@ mod tests {
         assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
         assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn status_reads_every_exe_when_all_queries_succeed() {
+        let (mut queried, mut emitted) = (Vec::new(), Vec::<String>::new());
+        report_each(
+            &names(&["larp.exe", "other.exe"]),
+            |exe| {
+                queried.push(exe.to_string());
+                Ok(())
+            },
+            |row| emitted.push(row.to_string()),
+        )
+        .unwrap();
+        assert_eq!(queried, ["larp.exe", "other.exe"]);
+        assert!(emitted.is_empty(), "{emitted:?}");
+    }
+
+    #[test]
+    fn a_failed_query_is_reported_and_the_exes_after_it_are_still_read() {
+        let (mut queried, mut emitted) = (Vec::new(), Vec::<String>::new());
+        let err = report_each(
+            &names(&["larp.exe", "other.exe", "third.exe"]),
+            |exe| {
+                queried.push(exe.to_string());
+                if exe == "other.exe" {
+                    bail!("NvAPI_DRS_FindApplicationByName(other.exe) failed (-1)");
+                }
+                Ok(())
+            },
+            |row| emitted.push(row.to_string()),
+        )
+        .expect_err("a failed query must fail the command");
+        assert_eq!(queried, ["larp.exe", "other.exe", "third.exe"]);
+        assert_eq!(
+            emitted,
+            ["other.exe: could not be read (NvAPI_DRS_FindApplicationByName(other.exe) failed (-1))"]
+        );
+        assert_eq!(err.to_string(), "1 of 3 profile queries failed");
+    }
+
+    #[test]
+    fn every_failed_query_gets_a_row() {
+        let mut emitted = Vec::<String>::new();
+        let err = report_each(
+            &names(&["larp.exe", "other.exe"]),
+            |exe| bail!("NvAPI_DRS_GetSetting({exe}) failed (-160)"),
+            |row| emitted.push(row.to_string()),
+        )
+        .expect_err("all failed");
+        assert_eq!(emitted.len(), 2);
+        assert!(emitted[0].starts_with("larp.exe: could not be read ("), "{emitted:?}");
+        assert!(emitted[1].starts_with("other.exe: could not be read ("), "{emitted:?}");
+        assert_eq!(err.to_string(), "2 of 2 profile queries failed");
     }
 }
