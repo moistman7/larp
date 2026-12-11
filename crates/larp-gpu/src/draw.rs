@@ -7087,6 +7087,53 @@ impl State {
         Some(first)
     }
 
+    /// The water reflections' temporal resolve (sr_denoising
+    /// CS_TemporalResolve2_Water, 9a33a94e) takes the tiles the water's
+    /// tiling (5e7cd6d3, CS_Tiling_Generate_Water) lists. The tiling keeps
+    /// two lists with their records in one argument buffer: at bytes 0 and
+    /// 32 four groups a tile, the tile's corner in full-resolution pixels
+    /// ((2y) << 16 | 2x), for every water tile; at 64 and 96 one group a
+    /// tile, the corner at half resolution, only when the reflection is
+    /// traced below the frame's resolution (its constants' +0x20 below
+    /// +0x50). The resolve makes the same test and at full resolution
+    /// splits a tile among four groups, adding (sub-tile x 8) to the corner
+    /// as it is: the first list. Local change, from Nerr 5.2 f73e22bb. The title dispatches it from the record at
+    /// 64 at either resolution (its pre-pass and fallback take 0 at full
+    /// resolution), so at full resolution (global illumination ultra, whose
+    /// row traces the water's reflection at the frame's size) it ran no
+    /// group and the water had no reflection. The bytes to move the record
+    /// back by: 64 when the resolve's traced reflection (s1+104) is as wide
+    /// as what it writes (s1+128), the resolve's own test of full
+    /// resolution; else 0.
+    fn sr_water_resolve_back(&self, p: &HostPipeline) -> u64 {
+        const RESOLVE: &str = "9a33a94e28209a2f";
+        let Some(stage) = p.stages.first() else { return 0 };
+        if !stage.shader.hash.eq_ignore_ascii_case(RESOLVE) {
+            return 0;
+        }
+        let t = stage.translated();
+        let width = |offset: u32| -> Option<u64> {
+            let u = t.used.iter().find(|u| u.root == RootType::Table && u.slot == 1 && u.table_offset_dwords == offset)?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                return None;
+            };
+            match crate::descriptor::view(table + u64::from(offset) * 4)? {
+                View::Shader(r, _) | View::Unordered(r, ..) => crate::resource::texture_width(r as This),
+                _ => None,
+            }
+        };
+        match (width(104), width(128)) {
+            (Some(traced), Some(written)) if traced == written => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!("water reflections: the temporal resolve at full resolution dispatched from its full-resolution record (64 bytes back)");
+                });
+                64
+            }
+            _ => 0,
+        }
+    }
+
     /// The reflections' two spatial filters (sr_tracing, 63381c32 and
     /// ff6fdf23) take the tiles their tiling (2cc4c197,
     /// CS_Tiling_Generate_Opaque) lists, one group a tile at half
@@ -8396,7 +8443,7 @@ impl State {
         // The reflections' spatial filters at full resolution: the record
         // with four groups a tile, 64 bytes on (`sr_filter_shift`; from Nerr 5.1).
         let arguments = if kind == DISPATCH && max == 1 && count.is_none() {
-            arguments + self.sr_filter_shift(p)
+            (arguments + self.sr_filter_shift(p)).wrapping_sub(self.sr_water_resolve_back(p))
         } else {
             arguments
         };
