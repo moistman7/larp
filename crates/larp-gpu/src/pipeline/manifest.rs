@@ -48,10 +48,11 @@ const RECORD: usize = 32;
 /// [`load`]'s word for a manifest of another identity.
 const STALE: &str = "another build's, replaced at the next save";
 
-/// Variables of these names change nothing a blob's name follows from:
+/// Variables of these names add no separate input to a blob's name:
 /// runtime knobs, scripted input (a path that a test harness gives each
-/// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 27] = [
+/// run), logging, stall and crash diagnostics, and the GPU selector (the
+/// selected adapter is already part of the blob directory identity).
+const RUNTIME_ONLY: [&str; 28] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,6 +65,7 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    "LARP_GPU_LUID",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_INPUT_SCRIPT",
@@ -748,12 +750,32 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
-            "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
-            "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
-            "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
-            "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",
-            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_PRELOAD",
+            "LARP_PRELOAD_FLUSH_S",
+            "LARP_KEEP_GRAPHICS_PIPELINES",
+            "LARP_KEEP_DRAWN_PIPELINES",
+            "LARP_KEEP_WORLD_LOAD",
+            "LARP_QUAD_PREWARM",
+            "LARP_QUAD_VARIANT_WAIT",
+            "LARP_PIPELINE_BLOBS_MEMORY_MB",
+            "LARP_PIPELINE_WAIT_MS",
+            "LARP_PIPELINE_HOLD_PRIORITY",
+            "LARP_WORKER_STACK_MB",
+            "LARP_LOG",
+            "LARP_LOG_FILE",
+            "LARP_CARD_TIMES",
+            "LARP_GPU_LUID",
+            "LARP_INPUT_SCRIPT",
+            "LARP_WARM_MANIFEST",
+            "LARP_DSP_REVERB",
+            "LARP_SUBRENDER_WORKERS",
+            "larp_log",
+            "PATH",
+            "LARPX",
+            "LARP_SHADER_REPLACE",
+            "VKD3D_CONFIG",
+            "LARP_PRELOADX",
+            "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
@@ -769,11 +791,27 @@ mod tests {
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
+            ("LARP_GPU_LUID", "00000000:00000020"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    #[test]
+    fn gpu_luid_selector_spelling_does_not_change_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for value in ["00000000:00000020", "0x00000000:0x00000020"] {
+            let mut selected = base.clone();
+            selected.env.extend(
+                blob_env([(OsString::from("LARP_GPU_LUID"), OsString::from(value))].into_iter()),
+            );
+            let entries = decode(&bytes, &selected.identity())
+                .unwrap_or_else(|| panic!("LARP_GPU_LUID={value} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
     }
