@@ -13776,7 +13776,9 @@ impl HostList {
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        // Not zeroed: the list zeroes the words it charges and copies
+        // ([`HostList::zero_card_budget`]) before its first clamp.
+        let buffer = host()?.uav_piece(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -19630,6 +19632,32 @@ impl Host {
                 Some(zeros)
             })
             .as_ref()
+    }
+
+    /// A buffer as [`Host::uav_buffer`]'s, but a piece of a heap that stays
+    /// (`crate::heaps`) where there is room for one: for buffers made and let
+    /// go in play, where an allocation of their own now and then holds the
+    /// calling thread for tens of milliseconds (measured up to 256 ms).
+    /// **Not zeroed** as a committed one is: the caller writes every byte
+    /// that is read. Local change, from Nerr 5.2 b8ae9e8e (koolaid's
+    /// small-buffers-placed patch; upstream #5119 places the buffer objects'
+    /// copies). `LARP_SMALL_BUFFERS_PLACED=0`: always committed, as before.
+    #[track_caller]
+    pub(crate) fn uav_piece(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        static PLACED: OnceLock<bool> = OnceLock::new();
+        if *PLACED.get_or_init(|| larp_core::switch::on_by_default("LARP_SMALL_BUFFERS_PLACED"))
+            && let Some(buffer) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::Card,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
+            return Some(buffer);
+        }
+        self.uav_buffer(pool, size)
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
