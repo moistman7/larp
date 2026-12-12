@@ -163,8 +163,12 @@ pub(crate) fn presented() {
 /// Additional swap chain presents made by a frame generator (such as
 /// Streamline DLSS-G) on top of the title's own present.
 pub(crate) fn presented_more(count: u64) {
+    add_generated(&PRESENTS, count);
+}
+
+fn add_generated(counter: &AtomicU64, count: u64) {
     if count > 0 {
-        PRESENTS.fetch_add(count, Ordering::Relaxed);
+        counter.fetch_add(count, Ordering::Relaxed);
     }
 }
 
@@ -673,10 +677,10 @@ mod tests {
 
     #[test]
     fn presented_more_tracks_generated_swapchain_presents() {
-        let before = PRESENTS.load(Ordering::Relaxed);
-        presented_more(0);
-        assert_eq!(PRESENTS.load(Ordering::Relaxed), before);
-        presented_more(2);
-        assert_eq!(PRESENTS.load(Ordering::Relaxed), before + 2);
+        let counter = AtomicU64::new(1);
+        add_generated(&counter, 0);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        add_generated(&counter, 2);
+        assert_eq!(counter.load(Ordering::Relaxed), 1 + 2);
     }
 }

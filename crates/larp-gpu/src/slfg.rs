@@ -1839,27 +1839,6 @@ mod tests {
     }
 
     #[test]
-    fn kept_limit_scales_with_swapchain_buffers_and_saturates() {
-        assert_eq!(kept_limit(0), 2);
-        assert_eq!(kept_limit(2), 4);
-        assert_eq!(kept_limit(4), 6);
-        assert_eq!(kept_limit(u32::MAX), (u32::MAX as usize).saturating_add(2));
-    }
-
-    #[test]
-    fn suppresses_only_wine_rsync_dynamic_mfg_noise() {
-        assert!(is_wine_rsync_mfg_noise(
-            "[20-14-47][streamline][error][tid:612][3s:687ms:391us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
-        ));
-        assert!(!is_wine_rsync_mfg_noise(
-            "generic.cpp:1408[setReflexSyncFG] NvAPI_D3D_SetReflexSync(...) failed error -3"
-        ));
-        assert!(!is_wine_rsync_mfg_noise(
-            "sl.dlss_g: DLSS Frame Generation present failed"
-        ));
-    }
-
-    #[test]
     fn extra_generated_counts_only_frames_beyond_title_present() {
         assert_eq!(extra_generated(0), 0);
         assert_eq!(extra_generated(1), 0);
@@ -1882,5 +1861,26 @@ mod tests {
         assert_eq!(apply_after_present_state(&fg_per, None), 0);
         assert_eq!(fg_per.load(Relaxed), 1);
         assert_eq!(shown_per_frame_from(true, &fg_per), 1);
+    }
+
+    #[test]
+    fn kept_limit_scales_with_swapchain_buffers_and_saturates() {
+        assert_eq!(kept_limit(0), 2);
+        assert_eq!(kept_limit(2), 4);
+        assert_eq!(kept_limit(4), 6);
+        assert_eq!(kept_limit(u32::MAX), (u32::MAX as usize).saturating_add(2));
+    }
+
+    #[test]
+    fn suppresses_only_wine_rsync_dynamic_mfg_noise() {
+        assert!(is_wine_rsync_mfg_noise(
+            "[20-14-47][streamline][error][tid:612][3s:687ms:391us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
+        ));
+        assert!(!is_wine_rsync_mfg_noise(
+            "generic.cpp:1408[setReflexSyncFG] NvAPI_D3D_SetReflexSync(...) failed error -3"
+        ));
+        assert!(!is_wine_rsync_mfg_noise(
+            "sl.dlss_g: DLSS Frame Generation present failed"
+        ));
     }
 }

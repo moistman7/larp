@@ -101,8 +101,28 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// Wave64 programs on a 64-lane host where not every lane runs: translated; the 16-bit sum
+/// also run on a 64-lane GPU (Windows).
+#[cfg(test)]
+mod partial_wave_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, no_screen_gradient, no_vignette, no_vignette_summary, rules_for};
+pub use by_hash::{CodeKey, ProgramFacts};
+
+/// First 8 bytes (big-endian) of `c`'s BLAKE3 digest.
+pub fn container_hash(c: &Container<'_>) -> u64 {
+    by_hash::hash(c)
+}
+
+/// Rules digest excluding [`by_hash::CODE`], computable without decompressing `XBCH`.
+pub fn static_rules_for(c: &Container<'_>, hash: u64) -> [u8; 32] {
+    by_hash::static_rules_for(c, hash)
+}
+
+/// Full [`rules_for`] digest given a known [`CodeKey`] and the program's [`ProgramFacts`].
+pub fn rules_for_with_code(c: &Container<'_>, hash: u64, code: Option<CodeKey>, facts: ProgramFacts) -> [u8; 32] {
+    by_hash::rules_for_with_code(c, hash, code, facts)
+}
 pub mod sites;
 mod container;
 mod counted;
@@ -114,6 +134,8 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+#[cfg(all(test, windows))]
+mod tail_tests;
 mod threading;
 pub mod validator;
 mod wave;
@@ -121,17 +143,19 @@ mod wave;
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
+use larp_core::wine::on_wine;
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_float_bits, host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, set_host_max_wave, set_host_nvidia,
-    set_ps_keep_waterfall_default,
+    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits,
+    host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave,
+    set_host_nvidia, set_ps_keep_waterfall_default,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -177,6 +201,58 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Whether the translator switches made for AMD's Windows driver alone are on by default
+/// on native Windows: `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES` (every vendor),
+/// `LARP_HEAP_FIRST_LANE` and `LARP_NO_LIVE_QUADS` (AMD cards). Off: they change the
+/// translation for every card they reach, and AMD's Windows defaults belong
+/// with that driver's own measurements. Each switch still turns on when asked for (`1`,
+/// `all`). Under Wine they are off by default either way. `larp-gpu`'s compiler guard
+/// (`LARP_COMPILER_GUARD`) and its AMD worker cap follow it too, and so do these
+/// switches' rows in `docs/environment-variables.md`.
+pub const WINDOWS_AMD_DEFAULTS: bool = false;
+
+/// A translator switch that is on by default on Windows where [`WINDOWS_AMD_DEFAULTS`] says
+/// so, and off under Wine (vkd3d-proton): an on word (`1`) turns it on, an off word (`0`)
+/// off, and anything else (or unset) leaves the default, as [`larp_core::switch::asked`]
+/// reads them.
+fn windows_switch(name: &str) -> bool {
+    windows_switch_for(name, std::env::var_os(name).as_deref(), on_wine())
+}
+
+/// [`windows_switch`] of a value already read, under Wine or not; `name` is
+/// only for the warning.
+fn windows_switch_for(name: &str, value: Option<&std::ffi::OsStr>, on_wine: bool) -> bool {
+    larp_core::switch::asked_in(name, value).unwrap_or(WINDOWS_AMD_DEFAULTS && !on_wine)
+}
+
+/// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
+/// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
+/// branch and leaves through the loop's own exit, as a loop whose branch goes straight back
+/// already does, instead of returning from the program at the latch. That return inside each
+/// loop made AMD's compiler keep the values of the whole program live through its loops
+/// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
+/// then goes on after the loop (a pixel lane is no longer discarded there). Off unless an on word (`1`)
+/// ([`WINDOWS_AMD_DEFAULTS`]: it was made for AMD's Windows driver). Part of the
+/// translation: the shader cache keys on it
+/// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
+pub fn loop_exit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
+/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
+/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
+/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
+/// Exact: no instruction moves. Off unless an on word (`1`) ([`WINDOWS_AMD_DEFAULTS`]: it was made for
+/// AMD's Windows driver). Part of the
+/// translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as this host
+/// takes it). Ported from cool_fox 1e316adbe.
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
+}
+
 /// Whether `LARP_LOOP_REPORT`'s value `value` enables the report: any set
 /// value other than `0` (the documented literal) once its surrounding
 /// whitespace is gone -- which cmd keeps, so `set LARP_LOOP_REPORT=0 && ...`
@@ -213,6 +289,16 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// Whether pixel-shader discard calls are deferred to a unified exit block.
+/// This is an opt-in workaround for an AMD RDNA 2 DXIL compiler miscompile;
+/// it leaves translations unchanged unless `LARP_DEFER_DISCARDS` is on
+/// ([`larp_core::switch::on`]). Part of the translation: the shader cache
+/// keys on its value as read.
+pub fn defer_pixel_discards() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| larp_core::switch::on("LARP_DEFER_DISCARDS"))
 }
 
 /// `LARP_SHADER_OPT`'s value; the established passes when it is unset or
@@ -350,17 +436,60 @@ pub struct UserData {
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
+    let hash = by_hash::hash(&c);
     let native = translated_program(&c)?;
-    let p = crate::spill::build(&native)?;
-    // Host ray queries in place of listed structure walks ([`sites`]); as before if that
-    // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
-            Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
-        }
+    translate_native(&c, hash, &native, false, false).map(|(shader, _)| shader)
+}
+
+/// [`translate`] using an already-parsed [`Container`], precomputed container
+/// BLAKE3 hash (`container_hash`), and already-decoded [`NativeProgram`] so the
+/// caller's cold path avoids re-parsing DXBC, re-hashing, and re-inflating `XBCH`.
+/// When `with_diag` is true, also returns `(live_quad_kills, lane_reads)` from
+/// the built IR without re-inflating or re-building IR.
+pub fn translate_native(
+    c: &Container<'_>,
+    hash: u64,
+    native: &NativeProgram,
+    quad_masked: bool,
+    with_diag: bool,
+) -> Result<(HostShader, Option<(u32, [u32; 3])>), ShaderError> {
+    let run = || {
+        let p = crate::spill::build(native)?;
+        let diag = with_diag.then(|| {
+            let kills = if native.stage == HwStage::Ps {
+                live_quad_kills_of(&p) as u32
+            } else {
+                0
+            };
+            let reads = lower::lane_reads(&p, native.stage, native.wave64).map(|n| n as u32);
+            (kills, reads)
+        });
+        // Host ray queries in place of listed structure walks ([`sites`]); as before if that
+        // form does not translate.
+        let shader = if let Some(q) = sites::substituted_hashed(hash, native, &p) {
+            match translate_built_hashed(c, hash, native, &q) {
+                Ok(shader) => shader,
+                Err(e) => {
+                    sites::note(hash, &format!("translated with its walks: {e}"));
+                    translate_built_hashed(c, hash, native, &p)?
+                }
+            }
+        } else {
+            translate_built_hashed(c, hash, native, &p)?
+        };
+        Ok((shader, diag))
+    };
+    let attempt = || if quad_masked { lower::with_quad_mask(run) } else { run() };
+    let first = attempt();
+    // RDNA can retry an unsupported wave64 form without unpacking the container again.
+    if matches!(first, Err(ShaderError::Unsupported { .. }))
+        && lower::host_runs_wave64()
+        && !host_uses_wave32()
+        && let Ok(shader) = lower::with_forced_wave32(attempt)
+    {
+        return Ok(shader);
     }
-    translate_built(&c, &native, &p)
+    first
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -441,29 +570,199 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 /// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
 /// of its own. The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
-    sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
+    sites::counted() && Container::parse(container).is_ok_and(|c| differs_by_diagnostics_hash(by_hash::hash(&c)))
+}
+
+/// [`differs_by_diagnostics`] using an already-computed container hash.
+pub fn differs_by_diagnostics_hash(hash: u64) -> bool {
+    sites::counted() && sites::has_bodies(hash)
+}
+
+/// What `LARP_NO_LIVE_QUADS` says of the pixel programs whose killed lanes go on with their
+/// quad ([`structure::live_quad_sources`]): which of them are translated with those lanes
+/// leaving at the kill instead ([`structure::without_live_quads`]).
+///
+/// On AMD cards under Windows (RX 6800 XT, RX 6950 XT, RX 6600 and RX 9070 XT in the reports;
+/// driver 32.0.21045.29003) a pixel program in the first form removed the device seconds
+/// into the world (0x887A0006, a page fault at an address inside no allocation): its kill
+/// reads the live bit of the four lanes of the quad (`isHelperLane`, four `QuadReadLaneAt`),
+/// and the lanes of a quad without a live lane leave there (`discard`, `ret`). Several
+/// programs of that form each did it alone, and with every one in the other form the world
+/// ran on (#353: Dyll-Dot found the form and wrote the switch; #430: 88 minutes on the
+/// RX 6950 XT). Why the driver faults on it is not known.
+///
+/// The other form is the one a program falls back to when the first does not translate:
+/// a killed lane is no quad partner past the kill, so derivatives at the edge of an
+/// alpha-tested surface can differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoLiveQuads {
+    /// Not set, or not readable: every such program on an AMD host under Windows where
+    /// [`WINDOWS_AMD_DEFAULTS`] says so, none on another (nor under Wine, [`live_quads_host`]).
+    ByHost,
+    /// `0`, `off`, `none`, `false`, `no`.
+    None,
+    /// `1`, `on`, `all`, `true`, `yes`, also as one entry of a list (`all,<hash>`).
+    All,
+    /// A list of program hashes (16 hex digits each, `0x` before them allowed, by commas), in order.
+    Named(Vec<u64>),
+}
+
+/// Whether `word` names every program for `LARP_NO_LIVE_QUADS`: `all` or an on word
+/// ([`larp_core::switch::on_off`]), case and spaces aside.
+fn names_all(word: &str) -> bool {
+    word.trim().eq_ignore_ascii_case("all") || larp_core::switch::on_off(word) == Some(true)
+}
+
+/// Whether `word` names no program for `LARP_NO_LIVE_QUADS`: `none` or an off word.
+fn names_none(word: &str) -> bool {
+    word.trim().eq_ignore_ascii_case("none") || larp_core::switch::on_off(word) == Some(false)
+}
+
+#[cfg(test)]
+fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
+    read_no_live_quads(value).0
+}
+
+/// [`NoLiveQuads`] of a `LARP_NO_LIVE_QUADS` value, and the entries of a list that are no
+/// program hash and no word for every program, as written (for the log, [`no_live_quads_unread`]).
+fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
+    let v = value.map(str::trim).unwrap_or_default();
+    if v.is_empty() {
+        return (NoLiveQuads::ByHost, Vec::new());
+    }
+    if names_none(v) {
+        return (NoLiveQuads::None, Vec::new());
+    }
+    if names_all(v) {
+        return (NoLiveQuads::All, Vec::new());
+    }
+    let hash = |h: &str| {
+        let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
+        (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+    };
+    let (mut named, mut unread, mut all) = (Vec::new(), Vec::new(), false);
+    for entry in v.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        if names_all(entry) {
+            all = true;
+        } else if let Some(h) = hash(entry) {
+            named.push(h);
+        } else {
+            unread.push(entry.to_owned());
+        }
+    }
+    let asked = if all {
+        // Every program: the hashes beside it name some of them.
+        NoLiveQuads::All
+    } else if named.is_empty() || !unread.is_empty() {
+        // An entry that is no hash: as not set, so an AMD host keeps its default.
+        NoLiveQuads::ByHost
+    } else {
+        named.sort_unstable();
+        named.dedup();
+        NoLiveQuads::Named(named)
+    };
+    (asked, unread)
+}
+
+impl NoLiveQuads {
+    /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
+    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+        match self {
+            NoLiveQuads::ByHost => host_amd,
+            NoLiveQuads::None => false,
+            NoLiveQuads::All => true,
+            NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+
+    /// What the translation cache keys: nothing when no program is taken, so the keys of
+    /// the hosts and runs it changes nothing for stay as they were.
+    fn key(&self, host_amd: bool) -> Option<String> {
+        match self {
+            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
+            NoLiveQuads::None => None,
+            NoLiveQuads::All => Some("all".to_owned()),
+            NoLiveQuads::Named(named) => {
+                Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
+            }
+        }
+    }
+}
+
+fn no_live_quads_read() -> &'static (NoLiveQuads, Vec<String>) {
+    static ASKED: std::sync::OnceLock<(NoLiveQuads, Vec<String>)> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_no_live_quads(std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref()))
+}
+
+fn no_live_quads() -> &'static NoLiveQuads {
+    &no_live_quads_read().0
+}
+
+/// The entries of `LARP_NO_LIVE_QUADS` that were not read (no program hash, no word for every
+/// program), as written: for the log, which this crate does not write.
+pub fn no_live_quads_unread() -> &'static [String] {
+    &no_live_quads_read().1
+}
+
+/// `LARP_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
+/// cache's key and the log: `all`, a list of hashes, or nothing. The host's vendor is read
+/// at each call (`set_host_amd`, when the host device is made), not kept.
+pub fn no_live_quads_key() -> Option<String> {
+    no_live_quads().key(live_quads_host())
+}
+
+/// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD card under Windows only. The
+/// device losses it avoids were AMD's Windows driver's (`amdxc64`); under Wine the programs go
+/// to vkd3d-proton and RADV/ACO, which run the first form, and the other form there gives the
+/// quad partners of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT
+/// under Proton). As `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`, measured on Windows only.
+fn live_quads_host() -> bool {
+    live_quads_host_for(lower::host_is_amd(), on_wine())
+}
+
+/// [`live_quads_host`] of a host by its vendor, under Wine or not.
+fn live_quads_host_for(is_amd: bool, on_wine: bool) -> bool {
+    WINDOWS_AMD_DEFAULTS && is_amd && !on_wine
+}
+
+/// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
+/// `LARP_NO_LIVE_QUADS` says: the form [`NoLiveQuads`] picks, for tools and tests.
+pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
+    let p = crate::spill::build(&native)?;
+    FELL_BACK.with(|f| f.set(None));
+    structure::without_live_quads(|| translate_structured(&c, by_hash::hash(&c), &native, &p))
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
-fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+fn translate_built_hashed(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
-        return structure::without_live_quads(|| translate_structured(c, native, p));
+        return structure::without_live_quads(|| translate_structured(c, hash, native, p));
     }
-    match translate_structured(c, native, p) {
+    if no_live_quads().takes(live_quads_host(), hash) && !structure::live_quad_sources(p).is_empty() {
+        return structure::without_live_quads(|| translate_structured(c, hash, native, p));
+    }
+    match translate_structured(c, hash, native, p) {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
             FELL_BACK.with(|f| f.set(Some(e)));
-            structure::without_live_quads(|| translate_structured(c, native, p))
+            structure::without_live_quads(|| translate_structured(c, hash, native, p))
         }
         r => r,
     }
 }
 
 thread_local! {
-    /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
+    /// Why the last [`translate_built_hashed`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
 }
@@ -491,7 +790,11 @@ pub fn live_quad_kills(container: &[u8]) -> usize {
         return 0;
     }
     let Ok(p) = crate::spill::build(&native) else { return 0 };
-    let sources = structure::live_quad_sources(&p);
+    live_quad_kills_of(&p)
+}
+
+fn live_quad_kills_of(p: &ir::Program) -> usize {
+    let sources = structure::live_quad_sources(p);
     let read: std::collections::HashSet<_> = p
         .blocks
         .iter()
@@ -599,15 +902,20 @@ fn psv_entry_name_uses_the_entry_offset() {
     assert_eq!(psv_entry_name(&psv), None);
 }
 
-/// [`translate_built`] of one structurisation.
-fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+/// [`translate_built_hashed`] of one structurisation.
+fn translate_structured(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);
     let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(p, native)?;
     let st = st?;
-    emit(c, native, p, &st, &io, &res)
+    emit_hashed(c, hash, native, p, &st, &io, &res)
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -619,13 +927,25 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    emit_hashed(c, by_hash::hash(c), native, p, st, io, res)
+}
+
+fn emit_hashed(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
+    ir::with_gone(by_hash::stripped_gone_of(hash), || {
+        match emit_forms(c, hash, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
             Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                lower::with_measured_descriptors(|| emit_forms(c, hash, native, p, st, io, res))
             }
             r => r,
         }
@@ -635,6 +955,7 @@ pub fn emit(
 /// [`emit`]: the forms tried.
 fn emit_forms(
     c: &Container,
+    hash: u64,
     native: &NativeProgram,
     p: &ir::Program,
     st: &structure::Structured,
@@ -646,22 +967,22 @@ fn emit_forms(
     lower::take_live_quads();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
-    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
-    let mut lowering = by_hash::lowering(c);
+    let mut lowering = by_hash::lowering_of(hash);
     // (local change: F10 Vignette's strengths, by the program's code as stored)
     lowering.layer_scaled = by_hash::layer_scaled(&native.code);
     let _lowering = by_hash::enter_lowering(lowering);
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
-    if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
+    if by_hash::rule_of(hash) == Some(by_hash::Rule::LocalWaves)
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
         && lower::wave_local(p, st).is_ok()
     {
-        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        let local = lower::with_local_waves(|| emit_program(c, hash, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
             return local.map(|(shader, _)| shader);
         }
@@ -676,7 +997,7 @@ fn emit_forms(
             let st = structure::structure(&p).ok()?;
             let io = io::raise(&p, native).ok()?;
             let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
-            let (shader, wave) = emit_program(c, native, &p, &st, &io, &res).ok()?;
+            let (shader, wave) = emit_program(c, hash, native, &p, &st, &io, &res).ok()?;
             // Leave the usual retry ladder in charge of wave64-only forms
             // on a wave32 host.
             (!host_uses_wave32() || wave != Some(64)).then_some(shader)
@@ -687,7 +1008,27 @@ fn emit_forms(
         // The retry must start with the needs from its own lowering.
         lower::take_needs();
     }
-    let original = emit_program(c, native, p, st, io, res);
+    let original = emit_program(c, hash, native, p, st, io, res);
+    // A console wave64 compute program on a host that runs the console's waves (64 lanes,
+    // AMD) refused where not every lane runs: once more without its early-outs, then
+    // without its skips, as the 32-lane forms below do. Only for programs that do not
+    // translate otherwise; every other program's translation stays as it was.
+    if !host_uses_wave32()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+    {
+        for form in [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)] {
+            let Some(p) = form else { continue };
+            let Ok(st) = structure::structure(&p) else { continue };
+            let Ok(io) = io::raise(&p, native) else { continue };
+            let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
+            let again = emit_program(c, hash, native, &p, &st, &io, &res);
+            if again.is_ok() {
+                return again.map(|(shader, _)| shader);
+            }
+        }
+    }
     if native.stage == HwStage::Cs
         && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::IEEE_WAVE)
     {
@@ -695,7 +1036,7 @@ fn emit_forms(
         // widen all its lane branches, including those choosing an SGPR written to MODE.
         let wide: Vec<_> = lower::ieee_lane_branches(st).collect();
         if !wide.is_empty() && wide.iter().all(|&b| st.wave_any[b].is_some()) {
-            let (shader, wave) = widen_with(c, native, p, false, wide, Some((st, io, res)))?;
+            let (shader, wave) = widen_with(c, hash, native, p, false, wide, Some((st, io, res)))?;
             if !(native.wave64 && host_uses_wave32() && wave == Some(64)) {
                 return Ok(shader);
             }
@@ -719,8 +1060,8 @@ fn emit_forms(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
-            let paired = lane_pairs(c, native, p);
+        if by_hash::rule_of(hash) == Some(by_hash::Rule::LanePairs) {
+            let paired = lane_pairs(c, hash, native, p);
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
             }
@@ -749,8 +1090,8 @@ fn emit_forms(
         // lane the console keeps out of a region stays out of it), the per-lane branches
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false, Some((st, io, res)));
+        if by_hash::rule_of(hash) == Some(by_hash::Rule::WaveWide) {
+            let again = widen(c, hash, native, p, false, Some((st, io, res)));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -760,16 +1101,19 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), the two host waves
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
-            let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
+        if by_hash::rule_of(hash) == Some(by_hash::Rule::WaveWideMade) {
+            let again = lower::with_made(|| widen(c, hash, native, p, false, Some((st, io, res))));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
         }
-        let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
+        // (each made where it is first tried: a program the first form takes never makes the
+        // second; `form` reads nothing the lowering of the first changes)
+        let mut forms = [None, None];
+        for (n, f) in forms.iter_mut().enumerate() {
+            *f = form(if n == 0 { ir::without_early_outs(p) } else { ir::without_skips(p, false) });
             if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
+                let again = emit_program(c, hash, native, p, st, io, res);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
                 }
@@ -788,7 +1132,7 @@ fn emit_forms(
                 // lane runs, where the two host waves can exchange.
                 let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
                 if let Some((p, st, io, res)) = &*deep {
-                    let again = emit_program(c, native, p, st, io, res);
+                    let again = emit_program(c, hash, native, p, st, io, res);
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -798,8 +1142,8 @@ fn emit_forms(
                 // program as it is: no skip is left out, so a wave with no lane left for a
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
-                if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
-                    let again = lower::with_console_branches(|| widen(c, native, p, true, None));
+                if by_hash::rule_of(hash) == Some(by_hash::Rule::ConsoleBranches) {
+                    let again = lower::with_console_branches(|| widen(c, hash, native, p, true, None));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -816,7 +1160,7 @@ fn emit_forms(
             // (CS_Prop_BatchCull and CS_Tree_BatchCull: counts and offsets
             // read from the heap, in loops nested three deep).
             if idiom(p, st) == exact {
-                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                let local = lower::with_local_waves(|| emit_program(c, hash, native, p, st, io, res));
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
                 }
@@ -825,7 +1169,7 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
                 {
-                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    let local = lower::with_local_waves(|| emit_program(c, hash, native, p, st, io, res));
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
@@ -836,13 +1180,13 @@ fn emit_forms(
             // Last: every mask and lane read per host wave.
             for f in &forms {
                 if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                    let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
-            let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+            let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
             if done(&local) {
                 return local.map(|(shader, _)| shader);
             }
@@ -866,7 +1210,7 @@ fn emit_forms(
         ];
         if let Some(base) = bases.into_iter().flatten().next() {
             let first = std::ptr::eq(base, p).then_some((st, io, res));
-            let again = widen(c, native, base, false, first);
+            let again = widen(c, hash, native, base, false, first);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -884,7 +1228,7 @@ fn emit_forms(
                 ir::note_still_wide();
             } else {
                 let (again, wide) =
-                    ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res));
+                    ir::without_stall_guard(|| emit_forms(c, hash, native, p, st, io, res));
                 if again.is_ok() && !wide {
                     return again;
                 }
@@ -905,12 +1249,12 @@ fn emit_forms(
             } else {
                 lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
             };
-            let again = widen_with(c, native, p, false, initial_wide, Some((st, io, res)));
+            let again = widen_with(c, hash, native, p, false, initial_wide, Some((st, io, res)));
             match again {
                 Ok(_) => again,
                 // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
                 // rather than no translation)
-                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
+                Err(_) => lower::with_split_joins(|| emit_program(c, hash, native, p, st, io, res)),
             }
         }
         other => other,
@@ -929,11 +1273,11 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    match emit_program(c, native, &p, &st, &io, &res) {
+    match emit_program(c, hash, native, &p, &st, &io, &res) {
         // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
         // no translation)
         Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
-            lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
+            lower::with_split_joins(|| emit_program(c, hash, native, &p, &st, &io, &res))
         }
         r => r,
     }
@@ -1048,12 +1392,13 @@ fn barrier_in_wide(
 /// instruction of the loop masked off and leaves after one pass.
 fn widen(
     c: &Container,
+    hash: u64,
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
     first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    widen_with(c, native, p, per_lane_resources, Vec::new(), first)
+    widen_with(c, hash, native, p, per_lane_resources, Vec::new(), first)
 }
 
 /// [`widen`], with the branches of `initial_wide` wide from the first round on (stopping with
@@ -1063,6 +1408,7 @@ fn widen(
 /// than made again.
 fn widen_with(
     c: &Container,
+    hash: u64,
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
@@ -1097,13 +1443,19 @@ fn widen_with(
     };
     // (a first round with no branch wide is `structure(p)`: the caller's, when it has it)
     let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
+    // `io::raise` of `p` (no branch made wide changes it), raised where the first round
+    // without the caller's asks for it and kept for every round after.
+    let mut raised: Option<io::Io> = None;
     loop {
-        let (made_st, made_io, tracked);
+        let (made_st, tracked);
         let (st, io, res) = match first.take() {
             Some(f) => f,
             None => {
                 made_st = structure::structure_wide(p, &wide)?;
-                made_io = io::raise(p, native)?;
+                if raised.is_none() {
+                    raised = Some(io::raise(p, native)?);
+                }
+                let made_io = raised.as_ref().expect("raised above");
                 let res = match &per_lane {
                     Some(res) => res,
                     None => {
@@ -1111,7 +1463,7 @@ fn widen_with(
                         &tracked
                     }
                 };
-                (&made_st, &made_io, res)
+                (&made_st, made_io, res)
             }
         };
         if several_waves && barrier_in_wide(p, st, &wide) {
@@ -1120,7 +1472,7 @@ fn widen_with(
             return Err(BARRIER_IN_WIDE);
         }
         lower::take_needs();
-        let r = emit_program(c, native, p, st, io, res);
+        let r = emit_program(c, hash, native, p, st, io, res);
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
@@ -1188,7 +1540,12 @@ fn corner_index_mask() -> u32 {
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
 /// threads).
-fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
+fn lane_pairs(
+    c: &Container,
+    hash: u64,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
         (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
@@ -1196,7 +1553,7 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     let io = io::raise(p, native)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
     lower::take_needs();
-    let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
+    let r = lower::with_lane_pairs(|| emit_program(c, hash, native, p, &st, &io, &res));
     lower::take_needs();
     r
 }
@@ -1204,6 +1561,7 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
+    hash: u64,
     native: &NativeProgram,
     p: &ir::Program,
     st: &structure::Structured,
@@ -1291,7 +1649,7 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads_of(hash), || lower::lower(&parts))?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -1464,6 +1822,166 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod windows_amd_default_tests {
+    /// [`super::windows_switch_for`] of a value given as text.
+    fn windows_switch_for(value: Option<&str>, on_wine: bool) -> bool {
+        super::windows_switch_for("A_SWITCH", value.map(std::ffi::OsStr::new), on_wine)
+    }
+
+    /// The translator switches take `larp_core::switch`'s words: an on word
+    /// turns one on; an off word, an empty or another value leaves it off
+    /// (this build's default).
+    #[test]
+    fn translator_switches_read_the_switch_words() {
+        for on in ["1", "on", "true", "yes", " ON ", "Yes", "1\r\n"] {
+            assert!(windows_switch_for(Some(on), false), "{on:?}");
+        }
+        for value in ["0", "off", "False", " no ", "", "  ", "2", "maybe"] {
+            assert!(!windows_switch_for(Some(value), false), "{value:?}");
+        }
+    }
+
+    /// AMD's native-Windows translator defaults are off: an unset switch
+    /// stays off off Wine, no host takes `LARP_NO_LIVE_QUADS` by default, and
+    /// `LARP_HEAP_FIRST_LANE` is off on an AMD card under Windows.
+    #[test]
+    fn amd_windows_defaults_are_off() {
+        // Native Windows (not Wine), an AMD card, nothing set: off.
+        assert!(!windows_switch_for(None, false));
+        assert!(!windows_switch_for(Some(" "), false));
+        assert!(!super::live_quads_host_for(true, false));
+        assert!(!super::lower::heap_first_lane_default(true, false, None));
+        // Asked for, each still turns on; `0` stays off.
+        assert!(windows_switch_for(Some("1"), false));
+        assert!(windows_switch_for(Some(" 1 "), true));
+        assert!(!windows_switch_for(Some("0"), false));
+        assert!(super::lower::heap_first_lane_default(
+            true,
+            false,
+            Some(true)
+        ));
+        // Under Wine, off by default as before.
+        assert!(!windows_switch_for(None, true));
+        assert!(!super::live_quads_host_for(true, true));
+        assert!(!super::lower::heap_first_lane_default(true, true, None));
+    }
+}
+
+#[cfg(test)]
+mod no_live_quads_tests {
+    use super::{NoLiveQuads, parse_no_live_quads, read_no_live_quads};
+
+    const A: u64 = 0xc10e_7d95_d826_6d2a;
+    const B: u64 = 0x43fc_2af1_f709_20f1;
+
+    #[test]
+    fn unset_takes_every_program_on_an_amd_host_and_none_on_another() {
+        for unset in [None, Some(""), Some("  ")] {
+            let asked = parse_no_live_quads(unset);
+            assert_eq!(asked, NoLiveQuads::ByHost);
+            assert!(asked.takes(true, A));
+            assert!(!asked.takes(false, A));
+        }
+    }
+
+    #[test]
+    fn off_takes_none_and_all_takes_every_program_whatever_the_host() {
+        for off in ["0", "off", "none", " OFF ", "false", "No"] {
+            let asked = parse_no_live_quads(Some(off));
+            assert_eq!(asked, NoLiveQuads::None, "{off:?}");
+            assert!(!asked.takes(true, A) && !asked.takes(false, A));
+        }
+        for all in ["1", "on", "all", "All", "true", " YES "] {
+            let asked = parse_no_live_quads(Some(all));
+            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
+            assert!(asked.takes(true, A) && asked.takes(false, A));
+        }
+    }
+
+    #[test]
+    fn a_list_takes_the_programs_it_names_only_on_any_host() {
+        let asked = parse_no_live_quads(Some(" C10E7D95D8266D2A , 43fc2af1f70920f1,c10e7d95d8266d2a,"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
+        for amd in [false, true] {
+            assert!(asked.takes(amd, A) && asked.takes(amd, B));
+            assert!(!asked.takes(amd, A + 1));
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_no_list_of_hashes_is_as_unset() {
+        for bad in ["maybe", "c10e7d95", "c10e7d95d8266d2a,xyz", "c10e7d95d8266d2a;43fc2af1f70920f1", ",", "0,c10e7d95d8266d2a"] {
+            assert_eq!(parse_no_live_quads(Some(bad)), NoLiveQuads::ByHost, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hashes_may_be_written_with_0x() {
+        let asked = parse_no_live_quads(Some("0xc10e7d95d8266d2a, 0X43FC2AF1F70920F1"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
+        assert_eq!(parse_no_live_quads(Some("0XC10E7D95D8266D2A")), NoLiveQuads::Named(vec![A]));
+        // Still 16 digits after the prefix.
+        assert_eq!(parse_no_live_quads(Some("0xc10e7d95")), NoLiveQuads::ByHost);
+        assert_eq!(parse_no_live_quads(Some("0x0c10e7d95d8266d2a")), NoLiveQuads::ByHost);
+    }
+
+    #[test]
+    fn all_in_a_list_takes_every_program() {
+        for all in ["all,c10e7d95d8266d2a", "c10e7d95d8266d2a, ALL", "yes,0x43fc2af1f70920f1", "all,xyz"] {
+            let asked = parse_no_live_quads(Some(all));
+            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
+            assert!(asked.takes(false, A) && asked.takes(true, B));
+        }
+    }
+
+    #[test]
+    fn the_entries_not_read_are_named_as_written() {
+        let read = |value: &str| read_no_live_quads(Some(value)).1;
+        assert_eq!(read("c10e7d95d8266d2a, XYZ ,c10e7d95"), ["XYZ", "c10e7d95"]);
+        assert_eq!(read("all,Junk"), ["Junk"]);
+        assert_eq!(read("0,c10e7d95d8266d2a"), ["0"]);
+        // A word, a list of hashes or nothing leaves nothing unread.
+        for read_all in ["", "0", "true", "all,c10e7d95d8266d2a", "0xc10e7d95d8266d2a,", ","] {
+            assert!(read(read_all).is_empty(), "{read_all:?}");
+        }
+        assert!(read_no_live_quads(None).1.is_empty());
+    }
+
+    /// The cache's key holds the switch only where it takes a program, and one spelling of
+    /// each choice: a host or run it changes nothing for keeps the translations it has, and
+    /// one it changes something for is never served the other form's.
+    #[test]
+    fn the_cache_key_differs_exactly_where_the_translations_do() {
+        let key = |value: Option<&str>, amd: bool| parse_no_live_quads(value).key(amd);
+        // As before the switch: another vendor's host with it unset or off, an AMD host with it off.
+        assert_eq!(key(None, false), None);
+        assert_eq!(key(Some("0"), false), None);
+        assert_eq!(key(Some("0"), true), None);
+        // An AMD host's default is `all`, and is keyed as `all` asked for is.
+        assert_eq!(key(None, true).as_deref(), Some("all"));
+        assert_eq!(key(Some("ALL"), false), key(None, true));
+        assert_eq!(key(Some("1"), true), key(None, true));
+        assert_eq!(key(Some("yes"), false), key(None, true));
+        assert_eq!(key(Some("all,c10e7d95d8266d2a"), false), key(None, true));
+        // A list is keyed by its programs, however it is written.
+        let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
+        assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
+        assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a, 43fc2af1f70920f1"), false), list);
+        assert_eq!(key(Some("0x43fc2af1f70920f1,0XC10E7D95D8266D2A"), false), list);
+        assert_ne!(list, key(Some("all"), true));
+        assert_ne!(key(Some("c10e7d95d8266d2a"), true), list);
+        // What is keyed takes programs, and what is not keyed takes none.
+        for value in [None, Some("0"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk")] {
+            for amd in [false, true] {
+                let asked = parse_no_live_quads(value);
+                let takes_some = asked.takes(amd, A) || asked.takes(amd, B);
+                assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1725,7 +2243,7 @@ mod widen_tests {
         let c = empty_container();
         super::WIDENED.set(0);
         let (shader, _) =
-            super::widen(&c, &b.native, &b.p, false, Some((&b.st, &b.io, &b.res)))?;
+            super::widen(&c, super::by_hash::hash(&c), &b.native, &b.p, false, Some((&b.st, &b.io, &b.res)))?;
         validate_dxil(&shader.dxil);
         Ok(shader)
     }
@@ -1733,7 +2251,7 @@ mod widen_tests {
     /// Derives the initial widening set the same way as `emit_forms`.
     fn initial_wide(c: &crate::dxbc::Container<'_>, b: &Built) -> Vec<usize> {
         super::lower::take_needs();
-        let initial = super::emit_program(c, &b.native, &b.p, &b.st, &b.io, &b.res);
+        let initial = super::emit_program(c, super::by_hash::hash(c), &b.native, &b.p, &b.st, &b.io, &b.res);
         assert!(
             matches!(
                 &initial,
@@ -1759,6 +2277,7 @@ mod widen_tests {
         super::WIDENED.set(0);
         let (shader, _) = super::widen_with(
             &c,
+            super::by_hash::hash(&c),
             &b.native,
             &b.p,
             false,
