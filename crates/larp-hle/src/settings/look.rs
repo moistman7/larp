@@ -96,7 +96,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.image", &["gamma", "exposure"]),
-            ("look.section.hdr", &["hdr_game_brightness", "hdr_ui_brightness", "hdr_peak"]),
+            ("look.section.hdr", &["hdr_game_brightness", "hdr_ui_brightness", "hdr_peak", "hdr_dither"]),
             ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
@@ -1961,9 +1961,9 @@ pub(super) mod tests {
     fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
         let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
-        assert_eq!(section("look.section.hdr"), Some(&["hdr_game_brightness", "hdr_ui_brightness", "hdr_peak"][..]));
+        assert_eq!(section("look.section.hdr"), Some(&["hdr_game_brightness", "hdr_ui_brightness", "hdr_peak", "hdr_dither"][..]));
         assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
-        for key in ["hdr_game_brightness", "hdr_ui_brightness", "hdr_peak", "vignette", "film_grain", "lens_flares", "motion_blur"] {
+        for key in ["hdr_game_brightness", "hdr_ui_brightness", "hdr_peak", "hdr_dither", "vignette", "film_grain", "lens_flares", "motion_blur"] {
             assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
             assert!(
                 LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),

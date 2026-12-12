@@ -111,9 +111,9 @@ float4 center_hud(float2 uv) {
 
 float4 texel_hud(Corner c) : SV_Target {
     if (mode == 2)
-        return apply_color(center_hud(c.uv), c.uv);
+        return apply_color(center_hud(c.uv), c.uv, c.at.xy);
     float x = (c.uv.x - band_left) / (band_right - band_left);
     if (x < 0 || x > 1)
         return 0;
-    return apply_color(plane.SampleLevel(stretch, float2(x, c.uv.y), 0), float2(x, c.uv.y));
+    return apply_color(plane.SampleLevel(stretch, float2(x, c.uv.y), 0), float2(x, c.uv.y), c.at.xy);
 }

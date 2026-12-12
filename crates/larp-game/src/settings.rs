@@ -66,6 +66,8 @@ pub enum Target {
     HdrUi,
     /// Local change (HDR): the display's peak the highlights roll off to, in nits.
     HdrPeak,
+    /// Local change (HDR): the picture's dither, in 10-bit steps (`larp_gpu::planes::ask_dither`).
+    HdrDither,
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
@@ -113,6 +115,7 @@ impl Target {
             Target::HdrGame => Some("the launcher's game brightness"),
             Target::HdrUi => Some("the launcher's game brightness"),
             Target::HdrPeak => Some("the launcher's peak brightness"),
+            Target::HdrDither => Some("the launcher's dither (1.0)"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
@@ -142,6 +145,7 @@ impl Target {
             | Target::HdrGame
             | Target::HdrUi
             | Target::HdrPeak
+            | Target::HdrDither
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::FilmGrain
@@ -667,6 +671,26 @@ pub const SETTINGS: &[Setting] = &[
         about: "With HDR on: how bright the HUD, menus and map are, in nits, apart from the game.",
         target: Target::HdrUi,
         choices: NITS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_dither",
+        page: Page::Picture,
+        label: "HDR dither",
+        about: "With HDR on: fine noise over the picture against steps in smooth gradients (the sky, fog, dark scenes), in 10-bit steps. Higher if steps still show, 0 for none.",
+        target: Target::HdrDither,
+        choices: &[
+            c("0", 0.0),
+            c("0.5", 0.5),
+            c("1.0", 1.0),
+            c("1.5", 1.5),
+            c("2.0", 2.0),
+            c("2.5", 2.5),
+            c("3.0", 3.0),
+            c("3.5", 3.5),
+            c("4.0", 4.0),
+        ],
         when: When::Now,
         env: None,
     },

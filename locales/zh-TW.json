@@ -338,6 +338,8 @@
         "setting.hdr_ui_brightness.about": "With HDR on: how bright the HUD, menus and map are, in nits, apart from the game.",
         "setting.hdr_peak.label": "HDR peak brightness",
         "setting.hdr_peak.about": "With HDR on: the brightest the highlights go, in nits. Set it to your display's peak.",
+        "setting.hdr_dither.label": "HDR dither",
+        "setting.hdr_dither.about": "With HDR on: fine noise over the picture against steps in smooth gradients (the sky, fog, dark scenes), in 10-bit steps. Higher if steps still show, 0 for none.",
         "setting.exposure.label": "曝光 (EV)",
         "setting.film_grain.about": "實驗性：遊戲疊加在畫面上的雜訊。關閉即可移除。尚未在遊戲中確認。僅限遊戲版本 1.0.2.1。",
         "setting.film_grain.label": "底片顆粒",

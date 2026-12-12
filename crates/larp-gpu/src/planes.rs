@@ -71,8 +71,10 @@ cbuffer Params : register(b0) {
     float2 mv_scale;
     float2 mv_size;
     float mv_back;
-    // Local merge of #2668: kept last, after the HDR constants.
+    // Local merge of #2668, after the HDR constants.
     float bar_u_scale;
+    // Local change (HDR): the output's dither, in 10-bit steps (0 none).
+    float dither;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -171,6 +173,25 @@ float2 gain_uv(float2 uv, float3 colour) {
     }
     return best_err < 0.12 ? best : least;
 }
+// Fine noise over the HDR10 picture, so that smooth gradients (the sky, fog,
+// dark scenes) do not stand in steps: triangular, `dither` 10-bit steps a
+// channel. By the pixel alone: the same in the picture with and without the
+// interface, which frame generation compares, and still from frame to frame.
+// (Local change, after larp frontier RC11 7fef5b8d, GPL-3.0.)
+float hash01(uint2 p, uint c) {
+    uint v = p.x * 1973u + p.y * 9277u + c * 26699u;
+    v = v * 747796405u + 2891336453u;
+    uint w = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    w = (w >> 22u) ^ w;
+    return float(w) * (1.0 / 4294967296.0);
+}
+float3 dithered(float3 pq, float2 at) {
+    // (Black stays black: the bars, and a faded-out picture.)
+    if (dither <= 0.0 || !any(pq > 0.0)) return pq;
+    uint2 px = uint2(at);
+    float3 n = float3(hash01(px, 0u) + hash01(px, 3u), hash01(px, 1u) + hash01(px, 4u), hash01(px, 2u) + hash01(px, 5u)) - 1.0;
+    return saturate(pq + n * (dither / 1023.0));
+}
 // The title's SDR picture as the base, its highlights lifted by the scene's gain.
 float4 sdr_lifted(float4 v, float2 uv) {
     float3 l = pow(saturate(v.rgb), gamma) * exposure_mul;
@@ -185,8 +206,12 @@ float4 interface_hdr10(float4 v) {
     return float4(hdr10(pow(c, gamma) * ui_nits) * v.a, v.a);
 }
 // `uv`: where `col` was read in the plane (the HDR gain is looked up there).
-float4 apply_color(float4 col, float2 uv) {
-    if ((flags & 4u) != 0u) return sdr_lifted(col, uv);
+// `at`: the pixel drawn.
+float4 apply_color(float4 col, float2 uv, float2 at) {
+    if ((flags & 4u) != 0u) {
+        float4 lifted = sdr_lifted(col, uv);
+        return float4(dithered(lifted.rgb, at), lifted.a);
+    }
     if ((flags & 8u) != 0u) return interface_hdr10(col);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
@@ -232,7 +257,7 @@ float4 texel(Corner c) : SV_Target {
         }
         col = float4(0.0, 0.0, 0.0, a);
     }
-    return apply_color(col, saturate(uv));
+    return apply_color(col, saturate(uv), c.at.xy);
 }
 "#;
 
@@ -305,7 +330,7 @@ const VIEWS: u32 = 192;
 /// The views of one draw.
 const EACH: u32 = 3;
 /// The draw's 32-bit root constants (`cbuffer Params`).
-const CONSTANTS: usize = 12;
+const CONSTANTS: usize = 13;
 
 /// Local change (HDR from an SDR base): whether the window's back buffer is
 /// an HDR10 one of ours ([`set_hdr`]).
@@ -321,11 +346,14 @@ struct HdrLook {
     ui: f32,
     peak: f32,
     gamma: f32,
+    dither: f32,
 }
 
 static ASKED_GAME: AtomicU32 = AtomicU32::new(0);
 static ASKED_UI: AtomicU32 = AtomicU32::new(0);
 static ASKED_PEAK: AtomicU32 = AtomicU32::new(0);
+/// The dither asked for in F10 (`-1.0`: none asked, the launcher's).
+static ASKED_DITHER: AtomicU32 = AtomicU32::new((-1.0f32).to_bits());
 
 fn env_num(key: &str, default: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
     std::env::var(key)
@@ -341,18 +369,20 @@ fn asked(at: &AtomicU32, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
 }
 
 fn hdr_look() -> HdrLook {
-    static LAUNCHER: OnceLock<(f32, f32, f32)> = OnceLock::new();
-    let &(paper, peak, gamma) = LAUNCHER.get_or_init(|| {
+    static LAUNCHER: OnceLock<(f32, f32, f32, f32)> = OnceLock::new();
+    let &(paper, peak, gamma, dither) = LAUNCHER.get_or_init(|| {
         (
             env_num("LARP_HDR_PAPER_WHITE", 200.0, 80.0..=500.0),
             env_num("LARP_HDR_PEAK", 1000.0, 200.0..=10000.0),
             env_num("LARP_HDR_GAMMA", 2.2, 1.8..=2.6),
+            env_num("LARP_HDR_DITHER", 1.0, 0.0..=4.0),
         )
     });
     let game = asked(&ASKED_GAME, 80.0..=500.0).unwrap_or(paper);
     let ui = asked(&ASKED_UI, 80.0..=500.0).unwrap_or(paper);
     let peak = asked(&ASKED_PEAK, 200.0..=10000.0).unwrap_or(peak).max(game);
-    HdrLook { paper: game, ui, peak, gamma }
+    let dither = asked(&ASKED_DITHER, 0.0..=4.0).unwrap_or(dither);
+    HdrLook { paper: game, ui, peak, gamma, dither }
 }
 
 fn ask(at: &AtomicU32, nits: Option<f64>) {
@@ -373,6 +403,12 @@ pub fn ask_ui_brightness(nits: Option<f64>) {
 /// The peak the highlights roll off to, in nits (F10 "HDR peak brightness"); `None`: the launcher's.
 pub fn ask_peak(nits: Option<f64>) {
     ask(&ASKED_PEAK, nits);
+}
+
+/// The HDR picture's dither in 10-bit steps, 0 (none) to 4 (F10 "HDR dither"); `None`: the launcher's.
+pub fn ask_dither(steps: Option<f64>) {
+    let v = steps.filter(|v| v.is_finite()).map_or(-1.0, |v| v.clamp(0.0, 4.0) as f32);
+    ASKED_DITHER.store(v.to_bits(), Ordering::Relaxed);
 }
 
 /// How HDR stands, for the F10 menu.
@@ -624,6 +660,7 @@ impl Pass {
                 moved.as_ref().map_or(0.0, |m| m.size[1] as f32).to_bits(),
                 moved.as_ref().map_or(0.0, |m| m.back.clamp(0.0, 1.0)).to_bits(),
                 bar_u_scale.to_bits(),
+                look.dither.to_bits(),
             ];
             list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
             let window_viewport = aspect_viewport(size);

@@ -510,6 +510,7 @@ fn env_with(
         },
         // Nits (local change, HDR).
         Target::HdrGame | Target::HdrUi | Target::HdrPeak => text.trim().parse::<f64>().ok().filter(|v| (80.0..=10000.0).contains(v)),
+        Target::HdrDither => text.trim().parse::<f64>().ok().filter(|v| (0.0..=4.0).contains(v)),
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -583,6 +584,7 @@ fn env_values(s: &Setting) -> String {
         Target::Sharpener | Target::Fov(_) => names(),
         Target::Vignette => format!("{}, or a number from 0 to 1", names()),
         Target::HdrGame | Target::HdrUi | Target::HdrPeak => format!("{}, or a number of nits from 80 to 10000", names()),
+        Target::HdrDither => format!("{}, or a number from 0 to 4", names()),
         Target::FilmGrain | Target::LensFlares => format!("{}, 1, 0, true, false, yes, no", names()),
         Target::AntiLag2 => format!("{}, or 0 or 1", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
@@ -636,6 +638,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrGame => larp_gpu::planes::ask_game_brightness(value),
         Target::HdrUi => larp_gpu::planes::ask_ui_brightness(value),
         Target::HdrPeak => larp_gpu::planes::ask_peak(value),
+        Target::HdrDither => larp_gpu::planes::ask_dither(value),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
@@ -699,7 +702,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::HdrGame | Target::HdrUi | Target::HdrPeak => larp_gpu::planes::hdr_status(),
+        Target::HdrGame | Target::HdrUi | Target::HdrPeak | Target::HdrDither => larp_gpu::planes::hdr_status(),
         Target::Language | Target::FirstPerson | Target::FilmGrain | Target::LensFlares | Target::Fov(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -1286,6 +1289,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrGame
             | Target::HdrUi
             | Target::HdrPeak
+            | Target::HdrDither
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::FilmGrain
@@ -1341,6 +1345,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrGame
             | Target::HdrUi
             | Target::HdrPeak
+            | Target::HdrDither
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::FilmGrain
