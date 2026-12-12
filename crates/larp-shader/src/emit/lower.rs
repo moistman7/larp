@@ -1673,6 +1673,8 @@ struct Lower<'a> {
     /// View shifts (value and proven upper bound in bytes), by
     /// `(block, descriptor load, first, allow_in_heap)`.
     shifts: HashMap<(usize, Site, u8, bool), (V, u32)>,
+    /// The `i32` values made as `0 - x`, with their `x` ([`Self::lds_subtract`]).
+    negated: HashMap<V, V>,
     /// Cached [`Self::listed_shift_bounded`] results by
     /// `(block, index, all_tabled, allow_in_heap)`.
     listed_shifts: HashMap<(usize, V, bool, bool), (V, u32)>,
@@ -5746,6 +5748,38 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// See [`set_host_refuses_wide_products`].
+static HOST_REFUSES_WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_refuses_wide_products`], whatever the host said.
+    pub(super) static TEST_REFUSES_WIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The first NVIDIA driver (times 100) known to refuse pipelines with `0x8007000E` for a
+/// group-shared atomic subtract (621.40); 635.05 refuses a 64-bit product of two variables
+/// too.
+const NVIDIA_REFUSES_FROM: u32 = 62140;
+
+/// Whether the host's driver refuses the pipelines of shaders that multiply two variables as
+/// 64-bit integers or subtract atomically from group-shared memory, by its NVIDIA version
+/// (times 100; `None` any other driver). Both are then written in forms it takes, which give
+/// the same bits.
+pub fn set_host_refuses_wide_products(nvidia_driver: Option<u32>) {
+    let on = nvidia_driver.is_some_and(|v| v >= NVIDIA_REFUSES_FROM);
+    HOST_REFUSES_WIDE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`set_host_refuses_wide_products`] said.
+pub fn host_refuses_wide_products() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REFUSES_WIDE.get() {
+        return on;
+    }
+    HOST_REFUSES_WIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Default for [`ps_keep_waterfall_enabled`]; set once at device startup
 /// (`true` only on Windows AMD GPUs without native `SV_Barycentrics`, i.e.
 /// RDNA 1 / RX 5000).
@@ -6669,6 +6703,7 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             slot_word_loads_emitted: 0,
             shifts: HashMap::new(),
+            negated: HashMap::new(),
             listed_shifts: HashMap::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
@@ -9573,6 +9608,9 @@ impl<'a> Lower<'a> {
 
     /// The high dword of a 32 × 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
+        if host_refuses_wide_products() {
+            return self.mul_hi_narrow(a, b, signed);
+        }
         let c = self.cur;
         let i64t = self.s.m.int(64);
         let ext = if signed { Cast::SExt } else { Cast::ZExt };
@@ -9583,6 +9621,39 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.bin(c, Bin::LShr, m, k32);
         self.s.flags |= flags::INT64;
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
+    }
+
+    /// [`Self::mul_hi`] in 32-bit arithmetic: the four 16 × 16-bit products with their
+    /// carries added up, exact for every operand. Signed: the unsigned high dword less `b`
+    /// where `a` is negative and less `a` where `b` is.
+    fn mul_hi_narrow(&mut self, a: V, b: V, signed: bool) -> V {
+        let c = self.cur;
+        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+        let (al, ah) = (self.s.m.bin(c, Bin::And, a, low), self.s.m.bin(c, Bin::LShr, a, k16));
+        let (bl, bh) = (self.s.m.bin(c, Bin::And, b, low), self.s.m.bin(c, Bin::LShr, b, k16));
+        let ll = self.s.m.bin(c, Bin::Mul, al, bl);
+        let hl = self.s.m.bin(c, Bin::Mul, ah, bl);
+        let lh = self.s.m.bin(c, Bin::Mul, al, bh);
+        let hh = self.s.m.bin(c, Bin::Mul, ah, bh);
+        // (at most 0xFFFF + 0xFFFF + 0xFFFE0001: no carry out of the dword)
+        let ll_hi = self.s.m.bin(c, Bin::LShr, ll, k16);
+        let hl_lo = self.s.m.bin(c, Bin::And, hl, low);
+        let cross = self.s.m.bin(c, Bin::Add, ll_hi, hl_lo);
+        let cross = self.s.m.bin(c, Bin::Add, cross, lh);
+        let hl_hi = self.s.m.bin(c, Bin::LShr, hl, k16);
+        let cross_hi = self.s.m.bin(c, Bin::LShr, cross, k16);
+        let hi = self.s.m.bin(c, Bin::Add, hh, hl_hi);
+        let hi = self.s.m.bin(c, Bin::Add, hi, cross_hi);
+        if !signed {
+            return hi;
+        }
+        let zero = self.s.m.i32(0);
+        let a_neg = self.s.m.cmp(c, pred::SLT, a, zero);
+        let b_neg = self.s.m.cmp(c, pred::SLT, b, zero);
+        let less_b = self.s.m.select(c, a_neg, b, zero);
+        let less_a = self.s.m.select(c, b_neg, a, zero);
+        let hi = self.s.m.bin(c, Bin::Sub, hi, less_b);
+        self.s.m.bin(c, Bin::Sub, hi, less_a)
     }
 
     /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
@@ -12086,7 +12157,14 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let at = self.begin_guarded(guard);
+        let less = match rmw {
+            _ if !host_refuses_wide_products() => None,
+            Some(Rmw::Sub) => Some(v0),
+            Some(Rmw::Add) => self.negated.get(&v0).copied(),
+            _ => None,
+        };
         let r = match rmw {
+            Some(_) if let Some(x) = less => self.lds_subtract(p, x),
             Some(Rmw::Add) if super::by_hash::current_lowering().exchanged_adds => self.lds_exchanged_add(p, v0),
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
             // Compare with data0, store data1.
@@ -12100,6 +12178,26 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
+    }
+
+    /// Keeps that `r` is `a - b`, for [`Self::lds_subtract`], where it is `0 - b`.
+    fn note_negated(&mut self, r: V, a: V, b: V) {
+        if self.s.m.int_value(a) == Some(0) {
+            self.negated.insert(r, b);
+        }
+    }
+
+    /// An atomic subtract of `x` from the LDS dword at `p`, its old value: an add of `x`
+    /// times a -1 read from the first lane, which the driver cannot fold into the subtract it
+    /// refuses ([`set_host_refuses_wide_products`]). The lanes that run the atomic run the
+    /// wave read, so it is -1 in each.
+    fn lds_subtract(&mut self, p: V, x: V) -> V {
+        let c = self.cur;
+        let (i32t, all) = (self.s.t.i32, self.s.m.i32(u32::MAX));
+        let minus_one = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[all]);
+        self.s.flags |= flags::WAVE_OPS;
+        let less = self.s.m.bin(c, Bin::Mul, x, minus_one);
+        self.s.m.atomic(c, super::bitcode::Rmw::Add, p, less)
     }
 
     /// `ds_add_u32` on the LDS dword at `p` with `data`, as a compare-exchange
@@ -12911,6 +13009,7 @@ impl<'a> Lower<'a> {
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
+                self.note_negated(r, a, b);
                 let carry = if name == "s_sub_u32" {
                     self.s.m.cmp(c, pred::IULT, a, b)
                 } else {
@@ -13106,6 +13205,9 @@ impl<'a> Lower<'a> {
     fn add_sub_carry(&mut self, c: usize, add: bool, a: V, b: V, cin: Option<V>) -> (V, V) {
         let op = if add { Bin::Add } else { Bin::Sub };
         let mut r = self.s.m.bin(c, op, a, b);
+        if !add && cin.is_none() {
+            self.note_negated(r, a, b);
+        }
         // Without a carry in: a + b wraps below a; a - b borrows when a < b.
         let mut carry = if add {
             self.s.m.cmp(c, pred::IULT, r, a)
@@ -15593,9 +15695,15 @@ impl<'a> Lower<'a> {
                 let x = self.src64(inst, 2)?;
                 let i64t = self.s.m.int(64);
                 self.s.flags |= flags::INT64;
-                let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
-                let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
-                let product = self.s.m.bin(c, Bin::Mul, a, b);
+                let product = if host_refuses_wide_products() {
+                    let lo = self.s.m.bin(c, Bin::Mul, a, b);
+                    let hi = self.mul_hi_narrow(a, b, false);
+                    self.join64(lo, hi)
+                } else {
+                    let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
+                    let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
+                    self.s.m.bin(c, Bin::Mul, a, b)
+                };
                 let r = self.s.m.bin(c, Bin::Add, product, x);
                 let carry = self.s.m.cmp(c, pred::IULT, r, x);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
@@ -17385,7 +17493,11 @@ impl<'a> Lower<'a> {
                     "v_subrev_nc_u32" => (Bin::Sub, b, a),
                     _ => (Bin::Mul, a, b),
                 };
-                self.s.m.bin(c, op, a, b)
+                let r = self.s.m.bin(c, op, a, b);
+                if matches!(op, Bin::Sub) {
+                    self.note_negated(r, a, b);
+                }
+                r
             }
             "v_xnor_b32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -24057,3 +24169,332 @@ mod scalar_scc_tests {
     }
 }
 
+#[cfg(test)]
+mod mul_hi_and_mad_u64_tests {
+    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    fn lower_cs(body: &[u32], wave64: bool) -> Vec<u8> {
+        let mut words = body.to_vec();
+        // v_mov_b32 v0, s2; v_mov_b32 v1, s3
+        words.extend([0x7E00_0202, 0x7E02_0203]);
+        // global_store_dword v[0:1], v4, off
+        words.extend([0xDC00_8000 | 0x1C << 18, 125 << 16 | 4 << 8]);
+        words.push(0xBF81_0000); // s_endpgm
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 4 << 1,
+                threads: [if wave64 { 64 } else { 32 }, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    /// Returns `(has_i64_type, i64_mul_count)` from the emitted DXIL bitcode.
+    fn inspect_i64_muls(dxil: &[u8]) -> (bool, usize) {
+        let mut i64_type_ids: Vec<usize> = Vec::new();
+        let mut types_ret_void: Vec<bool> = Vec::new();
+        let mut func_ret_void: Vec<bool> = Vec::new();
+        let mut globals = 0usize;
+        let mut const_is_i64: Vec<bool> = Vec::new();
+        let mut cur_const_ty = 0usize;
+        let mut val_is_i64: Vec<bool> = Vec::new();
+        let mut inst_started = false;
+        let mut i64_muls = 0usize;
+
+        super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| match blk {
+            Some(17) => {
+                let tid = types_ret_void.len();
+                match code {
+                    2 => types_ret_void.push(true),
+                    7 => {
+                        if ops.first() == Some(&64) {
+                            i64_type_ids.push(tid);
+                        }
+                        types_ret_void.push(false);
+                    }
+                    3 | 4 | 8 | 11 | 18 | 20 => types_ret_void.push(false),
+                    21 => {
+                        let ret_ty = ops.get(1).copied().unwrap_or(0) as usize;
+                        types_ret_void.push(types_ret_void.get(ret_ty).copied().unwrap_or(false));
+                    }
+                    _ => {}
+                }
+            }
+            Some(8) => match code {
+                7 => globals += 1,
+                8 => {
+                    let fty = ops[0] as usize;
+                    func_ret_void.push(types_ret_void.get(fty).copied().unwrap_or(false));
+                }
+                _ => {}
+            },
+            Some(11) => match code {
+                1 => cur_const_ty = ops[0] as usize,
+                3 | 4 | 6 | 7 => const_is_i64.push(i64_type_ids.contains(&cur_const_ty)),
+                _ => {}
+            },
+            Some(12) => {
+                if !inst_started {
+                    val_is_i64.resize(globals + func_ret_void.len(), false);
+                    val_is_i64.extend_from_slice(&const_is_i64);
+                    inst_started = true;
+                }
+                let id = val_is_i64.len();
+                match code {
+                    1 | 10 | 11 | 44 => {}
+                    2 => {
+                        let lhs_id = id.saturating_sub(ops[0] as usize);
+                        let is_i64 = val_is_i64.get(lhs_id).copied().unwrap_or(false);
+                        if is_i64 && ops.get(2) == Some(&2) {
+                            i64_muls += 1;
+                        }
+                        val_is_i64.push(is_i64);
+                    }
+                    3 => {
+                        let dst_ty = ops[1] as usize;
+                        val_is_i64.push(i64_type_ids.contains(&dst_ty));
+                    }
+                    16 => {
+                        let phi_ty = ops[0] as usize;
+                        val_is_i64.push(i64_type_ids.contains(&phi_ty));
+                    }
+                    29 => {
+                        let t_id = id.saturating_sub(ops[0] as usize);
+                        let is_i64 = val_is_i64.get(t_id).copied().unwrap_or(false);
+                        val_is_i64.push(is_i64);
+                    }
+                    34 => {
+                        let rel = ops[3] as usize;
+                        let abs_fn = id.saturating_sub(rel);
+                        let fn_idx = abs_fn.saturating_sub(globals);
+                        if !func_ret_void.get(fn_idx).copied().unwrap_or(false) {
+                            val_is_i64.push(false);
+                        }
+                    }
+                    _ => val_is_i64.push(false),
+                }
+            }
+            _ => {}
+        });
+        (!i64_type_ids.is_empty(), i64_muls)
+    }
+
+    #[test]
+    fn a_host_that_refuses_wide_products_gets_no_i64_multiply() {
+        super::TEST_REFUSES_WIDE.set(Some(false));
+        let wide = lower_cs(&[0xD400_0000 | 0x16a << 16 | 4, 256], false);
+        assert_eq!(inspect_i64_muls(&wide).1, 1, "any other host keeps the one product");
+        super::TEST_REFUSES_WIDE.set(Some(true));
+        let vop3 = |op: u32, vdst: u32, s0: u32, s1: u32, s2: u32| {
+            [0xD400_0000 | op << 16 | vdst, s2 << 18 | s1 << 9 | s0]
+        };
+        for wave64 in [false, true] {
+            // v_mul_hi_u32 v4, v0, s0 (VOP3 op 0x16a)
+            let dxil_u = lower_cs(&vop3(0x16a, 4, 256, 0, 0), wave64);
+            let (_has_i64_u, muls_u) = inspect_i64_muls(&dxil_u);
+            assert_eq!(muls_u, 0, "v_mul_hi_u32 must emit zero i64 muls (wave64={wave64})");
+
+            // v_mul_hi_i32 v4, v0, s0 (VOP3 op 0x16c)
+            let dxil_i = lower_cs(&vop3(0x16c, 4, 256, 0, 0), wave64);
+            let (_has_i64_i, muls_i) = inspect_i64_muls(&dxil_i);
+            assert_eq!(muls_i, 0, "v_mul_hi_i32 must emit zero i64 muls (wave64={wave64})");
+
+            // v_mad_u64_u32 v[4:5], s[10:11], v0, s0, v[2:3] (VOP3B op 0x176)
+            let mad = [
+                0xD400_0000 | (0x176 << 16) | (10 << 8) | 4,
+                (258 << 18) | (0 << 9) | 256,
+            ];
+            let mut body = vec![
+                0x7E04_0200, // v_mov_b32 v2, s0
+                0x7E06_0201, // v_mov_b32 v3, s1
+            ];
+            body.extend_from_slice(&mad);
+            // v_xor_b32 v4, v4, v5 so both low and high dwords stay live
+            body.push(0x3A08_0B04);
+            let dxil_mad = lower_cs(&body, wave64);
+            let (_has_i64_m, muls_m) = inspect_i64_muls(&dxil_mad);
+            assert_eq!(muls_m, 0, "v_mad_u64_u32 must emit zero i64 muls (wave64={wave64})");
+        }
+        super::TEST_REFUSES_WIDE.set(None);
+    }
+
+    /// The arithmetic of [`super::Lower::mul_hi_narrow`], step for step, against the product.
+    #[test]
+    fn the_narrow_high_dword_is_exact() {
+        let narrow = |a: u32, b: u32, signed: bool| {
+            let (al, ah, bl, bh) = (a & 0xffff, a >> 16, b & 0xffff, b >> 16);
+            let hl = ah * bl;
+            let cross = ((al * bl) >> 16) + (hl & 0xffff) + al * bh;
+            let hi = ah * bh + (hl >> 16) + (cross >> 16);
+            if !signed {
+                return hi;
+            }
+            let less = |neg: u32, x: u32| if (neg as i32) < 0 { x } else { 0 };
+            hi.wrapping_sub(less(a, b)).wrapping_sub(less(b, a))
+        };
+        let mut edges = vec![0u32, 1, 2, 0x7fff, 0x8000, 0xffff, 0x1_0000, 0x1_0001, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, 0xffff_0000, 0xffff_fffe, 0xffff_ffff];
+        let mut x = 0x9E37_79B9u32;
+        for _ in 0..400 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            edges.push(x);
+        }
+        for &a in &edges {
+            for &b in &edges {
+                assert_eq!(narrow(a, b, false), ((u64::from(a) * u64::from(b)) >> 32) as u32, "{a:#x} {b:#x}");
+                let s = (i64::from(a as i32) * i64::from(b as i32)) >> 32;
+                assert_eq!(narrow(a, b, true), s as u32, "signed {a:#x} {b:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_forms_follow_the_driver() {
+        // (any host but one of these drivers is translated as before)
+        for (driver, refuses) in [(None, false), (Some(61742), false), (Some(62140), true), (Some(63505), true)] {
+            assert_eq!(driver.is_some_and(|v| v >= super::NVIDIA_REFUSES_FROM), refuses, "{driver:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod lds_subtract_tests {
+    use crate::emit::shader::recording;
+    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    fn lower_lds_atomic(kind: &str, wave64: bool) -> (Vec<u8>, Vec<String>) {
+        let ds = |op: u32, vdst: u32, data: u32, addr: u32| {
+            [0x36 << 26 | op << 18, vdst << 24 | data << 8 | addr]
+        };
+        let mut words = vec![
+            0x7E02_0280, // v_mov_b32 v1, 0 (LDS address)
+            0x4A06_0081, // v_add_nc_u32 v3, 1, v0
+        ];
+        match kind {
+            "ds_sub" => words.extend(ds(0x21, 4, 3, 1)), // ds_sub_rtn_u32 v4, v1, v3
+            "neg_v_add" => {
+                words.push(0x4C0A_0680); // v_sub_nc_u32 v5, 0, v3
+                words.extend(ds(0x20, 4, 5, 1)); // ds_add_rtn_u32 v4, v1, v5
+            }
+            "plain_add" => words.extend(ds(0x20, 4, 3, 1)), // ds_add_rtn_u32 v4, v1, v3
+            _ => unreachable!(),
+        }
+        words.extend([0x7E00_0202, 0x7E02_0203]);
+        words.extend([0xDC00_8000 | 0x1C << 18, 125 << 16 | 4 << 8]);
+        words.push(0xBF81_0000);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15 | 4 << 1,
+                threads: [if wave64 { 64 } else { 32 }, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let (lowered, ops) = recording(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        });
+        (lowered.dxil, ops)
+    }
+
+    fn atomic_rmw_ops(dxil: &[u8]) -> Vec<u64> {
+        let mut ops_out = Vec::new();
+        super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(12) && code == 38 {
+                if let Some(&op) = ops.get(2) {
+                    ops_out.push(op);
+                }
+            }
+        });
+        ops_out
+    }
+
+    #[test]
+    fn lds_sub_and_negated_add_lower_to_add_with_wave_read_first_minus_one() {
+        super::TEST_REFUSES_WIDE.set(Some(false));
+        assert!(atomic_rmw_ops(&lower_lds_atomic("ds_sub", false).0).contains(&2), "any other host subtracts");
+        super::TEST_REFUSES_WIDE.set(Some(true));
+        for wave64 in [false, true] {
+            for kind in ["ds_sub", "neg_v_add"] {
+                let (dxil, ops) = lower_lds_atomic(kind, wave64);
+                let rmws = atomic_rmw_ops(&dxil);
+                assert!(!rmws.contains(&2), "{kind} wave64={wave64}: must not emit Rmw::Sub");
+                assert!(rmws.contains(&1), "{kind} wave64={wave64}: must emit Rmw::Add");
+                assert!(
+                    ops.iter().any(|o| o == "waveReadLaneFirst.i32"),
+                    "{kind} wave64={wave64}: must emit waveReadLaneFirst.i32"
+                );
+            }
+            let (dxil_add, ops_add) = lower_lds_atomic("plain_add", wave64);
+            let rmws_add = atomic_rmw_ops(&dxil_add);
+            assert!(rmws_add.contains(&1), "plain_add wave64={wave64}");
+            assert!(!rmws_add.contains(&2), "plain_add wave64={wave64}");
+            if !wave64 {
+                assert!(
+                    !ops_add.iter().any(|o| o == "waveReadLaneFirst.i32"),
+                    "plain_add wave32 should not emit waveReadLaneFirst"
+                );
+            }
+        }
+        super::TEST_REFUSES_WIDE.set(None);
+    }
+}

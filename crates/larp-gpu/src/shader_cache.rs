@@ -101,6 +101,10 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And whether the driver refuses 64-bit products (`set_host_refuses_wide_products`).
+        if larp_shader::emit::host_refuses_wide_products() {
+            hash.update(b"refuses_wide_products");
+        }
         // And whether pixel shaders keep the console's own waterfall loops (Windows RDNA 1),
         // separating enabled vs. disabled translations within the same build (even when
         // `LARP_PS_KEEP_WATERFALL` is unset and resolved from the host default). Adding

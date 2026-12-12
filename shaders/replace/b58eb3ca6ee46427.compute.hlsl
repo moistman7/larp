@@ -184,6 +184,7 @@
 //   The candidate: t v47, hit kind v57, triangle pointer v33, instance pointer v34. The body
 //   reads the candidate instance's +52, +60 and +48 and its triangle's +48.
 
+#include "mul_hi.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _491;
@@ -293,8 +294,8 @@ void comp_main()
     uint _262 = asuint(_170.y);
     uint _263 = _261 & 268435455u;
     uint _265 = _261 >> 29u;
-    uint64_t _267 = uint64_t(_263);
-    uint _271 = uint((_267 * uint64_t(_249 + uint((uint64_t(_249) * uint64_t((-_232) * _249)) >> 32ull))) >> 32ull);
+    uint _267 = _263;
+    uint _271 = mul_hi32(_267, _249 + mul_hi32(_249, (-_232) * _249));
     uint _274 = _263 - (_271 * _232);
     bool _275 = _232 <= _274;
     uint _276 = _275 ? (_271 + 1u) : _271;
@@ -302,7 +303,7 @@ void comp_main()
     precise float _282 = 4294966784.0f * _252;
     bool _283 = _252 == 0.0f;
     uint _285 = (_232 <= (_275 ? (_274 - _232) : _274)) ? (_276 + 1u) : _276;
-    uint _298 = uint((_267 * uint64_t(_278 + uint((uint64_t(_278) * uint64_t((-_195) * _278)) >> 32ull))) >> 32ull);
+    uint _298 = mul_hi32(_267, _278 + mul_hi32(_278, (-_195) * _278));
     uint _300 = _263 - (_298 * _195);
     bool _302 = _195 <= _300;
     uint _303 = _302 ? (_298 + 1u) : _298;
@@ -312,7 +313,7 @@ void comp_main()
     uint _310 = _308 ? (_303 + 1u) : _303;
     precise float _313 = 0.5f + float(_285);
     precise float _326 = _313 * _252;
-    uint _331 = _310 - (uint((uint64_t(_310) * uint64_t(_305 + uint((uint64_t(_305) * uint64_t((-_185) * _305)) >> 32ull))) >> 32ull) * _185);
+    uint _331 = _310 - (mul_hi32(_310, _305 + mul_hi32(_305, (-_185) * _305)) * _185);
     uint _337 = (_185 <= _331) ? (_331 - _185) : _331;
     uint _340 = (_185 <= _337) ? (_337 - _185) : _337;
     uint _343 = _308 ? (_306 - _195) : _306;

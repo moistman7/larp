@@ -50,6 +50,7 @@
 // register's value in the lanes outside the console's exec there, past the group-shared array (in the
 // translation as here); only lane 0's code uses what it reads.
 
+#include "mul_hi.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _1338;
@@ -2086,7 +2087,7 @@ void comp_main()
         precise float _7080 = _7066 * _7065;
         uint _7085 = asuint(((_7066 == 0.0f) || (_7065 == 0.0f)) ? 0.0f : _7080);
         uint _7094 = (4u & (~(_6290 << 2u))) + 4u;
-        uint _7095 = _7079 + uint((uint64_t(_7079) * uint64_t((-_7059) * _7079)) >> 32ull);
+        uint _7095 = _7079 + mul_hi32(_7079, (-_7059) * _7079);
         uint _7154;
         uint _7155;
         if (_192 < 256u)
@@ -2097,7 +2098,7 @@ void comp_main()
         else
         {
             uint _7097 = _192 + 4294967040u;
-            uint _7102 = uint((uint64_t(_7097) * uint64_t(_7095)) >> 32ull);
+            uint _7102 = mul_hi32(_7097, _7095);
             uint _7105 = _7097 - (_7102 * _7059);
             bool _7106 = _7059 <= _7105;
             uint _7107 = _7106 ? (_7102 + 1u) : _7102;
@@ -2131,7 +2132,7 @@ void comp_main()
         uint _7163 = min(_7162, NULL_SLOT);
         uint _7172 = asuint(asfloat(view_shifts.Load<uint>((min((min(_7162, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint _7173 = _7156 + _7172;
-        uint _7186 = uint((uint64_t(_7157) * uint64_t(_7095)) >> 32ull);
+        uint _7186 = mul_hi32(_7157, _7095);
         uint _7188 = _7157 - (_7186 * _7059);
         bool _7190 = _7059 <= _7188;
         uint _7192 = WaveReadLaneFirst(_7190 ? (_7188 - _7059) : _7188);

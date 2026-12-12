@@ -38,6 +38,7 @@
 // Bindings: the user data's 8 dwords (the two table words are dwords 4 and 5), the table lists (t252) and the
 // views' shifts (t253), as the translation.
 
+#include "mul_hi.hlsli"
 #include "view_heap_layout.hlsli"
 
 #define P precise
@@ -115,7 +116,7 @@ float med3(float a, float b, float c)
     return r;
 }
 
-uint mulhi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u); }
+uint mulhi_u32(uint a, uint b) { return mul_hi32(a, b); }
 
 // The console's unsigned division sequence (0x178-0x224: v_rcp_iflag_f32 of the divisor, two corrections).
 uint udiv_c(uint n, uint d)

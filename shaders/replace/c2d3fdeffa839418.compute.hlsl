@@ -87,6 +87,7 @@
 //   after a far site reads past the record R[contribution + geometry] (the readers' [I]).
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "mul_hi.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _186;
@@ -1636,7 +1637,7 @@ void comp_main()
                 precise float _1142 = _1141 + (-1.0f);
                 precise float _1144 = 1.0f - abs(_1133);
                 precise float _1147 = _1144 - abs(_1142);
-                uint _1153 = uint((uint64_t(_224) * uint64_t(_1121 + uint((uint64_t(_1121) * uint64_t((-_893) * _1121)) >> 32ull))) >> 32ull);
+                uint _1153 = mul_hi32(_224, _1121 + mul_hi32(_1121, (-_893) * _1121));
                 precise float _1154 = (-0.0f) - _1147;
                 float _1160 = clamp(((asuint(_1154) & 2147483647u) == 0u) ? _1154 : max(_1154, _1154), 0.0f, 1.0f);
                 precise float _1161 = (-0.0f) - _1160;
@@ -9231,7 +9232,7 @@ void comp_main()
                 precise float _32777 = _32776 + (-1.0f);
                 precise float _32779 = 1.0f - abs(_32770);
                 precise float _32782 = _32779 - abs(_32777);
-                uint _32788 = uint((uint64_t(_224) * uint64_t(_32759 + uint((uint64_t(_32759) * uint64_t((-_32547) * _32759)) >> 32ull))) >> 32ull);
+                uint _32788 = mul_hi32(_224, _32759 + mul_hi32(_32759, (-_32547) * _32759));
                 precise float _32789 = (-0.0f) - _32782;
                 float _32795 = clamp(((asuint(_32789) & 2147483647u) == 0u) ? _32789 : max(_32789, _32789), 0.0f, 1.0f);
                 precise float _32796 = (-0.0f) - _32795;

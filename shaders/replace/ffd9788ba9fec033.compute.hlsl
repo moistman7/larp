@@ -111,6 +111,7 @@
 //   after a far site reads past the record R[contribution + geometry] (the readers' [I]).
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "mul_hi.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _354;
@@ -1356,7 +1357,7 @@ void comp_main()
                         precise float _1266 = asfloat(heap_ByteAddressBuffer(_1117).Load<uint>((min(((_1150 < _1126) ? 20u : _1150), 2147483584u) >> 2u) * 4 + 0)) * _1128;
                         precise float _1267 = asfloat(heap_ByteAddressBuffer(_1117).Load<uint>((min(((_1174 < _1126) ? 32u : _1174), 2147483584u) >> 2u) * 4 + 0)) * _1128;
                         precise float _1268 = _1205 * _1128;
-                        uint _1273 = uint((uint64_t(_370) * uint64_t(_1141 + uint((uint64_t(_1141) * uint64_t((-_1096) * _1141)) >> 32ull))) >> 32ull);
+                        uint _1273 = mul_hi32(_370, _1141 + mul_hi32(_1141, (-_1096) * _1141));
                         precise float _1274 = asfloat(heap_ByteAddressBuffer(_1117).Load<uint>((min(((_1142 < _1126) ? 16u : _1142), 2147483584u) >> 2u) * 4 + 0)) * _1131;
                         precise float _1275 = _1274 + _1266;
                         precise float _1276 = asfloat(heap_ByteAddressBuffer(_1117).Load<uint>((min(((_1166 < _1126) ? 28u : _1166), 2147483584u) >> 2u) * 4 + 0)) * _1131;
@@ -13407,7 +13408,7 @@ void comp_main()
                         uint _58188 = min((_58184 ? HEAP_VIEW_SLOT : _58182), NULL_SLOT);
                         precise float _58223 = asfloat(heap_ByteAddressBuffer(_58078).Load<uint>((min(((_58134 < _58087) ? 32u : _58134), 2147483584u) >> 2u) * 4 + 0)) * _58089;
                         precise float _58224 = _58165 * _58089;
-                        uint _58229 = uint((uint64_t(_370) * uint64_t(_58101 + uint((uint64_t(_58101) * uint64_t((-_58058) * _58101)) >> 32ull))) >> 32ull);
+                        uint _58229 = mul_hi32(_370, _58101 + mul_hi32(_58101, (-_58058) * _58101));
                         precise float _58230 = asfloat(heap_ByteAddressBuffer(_58078).Load<uint>((min(((_58126 < _58087) ? 28u : _58126), 2147483584u) >> 2u) * 4 + 0)) * _58092;
                         precise float _58231 = _58230 + _58223;
                         precise float _58232 = _58157 * _58092;
@@ -25007,7 +25008,7 @@ void comp_main()
                     precise float _114710 = asfloat(heap_ByteAddressBuffer(_114565).Load<uint>((min(((_114597 < _114574) ? 20u : _114597), 2147483584u) >> 2u) * 4 + 0)) * _114576;
                     precise float _114711 = asfloat(heap_ByteAddressBuffer(_114565).Load<uint>((min(((_114621 < _114574) ? 32u : _114621), 2147483584u) >> 2u) * 4 + 0)) * _114576;
                     precise float _114712 = _114652 * _114576;
-                    uint _114717 = uint((uint64_t(_370) * uint64_t(_114588 + uint((uint64_t(_114588) * uint64_t((-_114545) * _114588)) >> 32ull))) >> 32ull);
+                    uint _114717 = mul_hi32(_370, _114588 + mul_hi32(_114588, (-_114545) * _114588));
                     precise float _114718 = asfloat(heap_ByteAddressBuffer(_114565).Load<uint>((min(((_114589 < _114574) ? 16u : _114589), 2147483584u) >> 2u) * 4 + 0)) * _114579;
                     precise float _114719 = _114718 + _114710;
                     precise float _114720 = asfloat(heap_ByteAddressBuffer(_114565).Load<uint>((min(((_114613 < _114574) ? 28u : _114613), 2147483584u) >> 2u) * 4 + 0)) * _114579;

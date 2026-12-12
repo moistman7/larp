@@ -122,6 +122,7 @@
 //   component of the normal on the paths where the position reads are not taken (with no copy); what the
 //   console leaves in it there is not read.
 
+#include "mul_hi.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _768;
@@ -305,7 +306,7 @@ void comp_main()
     precise float _369 = 1.0f / float(_366);
     precise float _371 = 4294966784.0f * _369;
     uint _377 = WaveReadLaneFirst(uint((_369 == 0.0f) ? 0.0f : _371));
-    uint _391 = uint((uint64_t(_154) * uint64_t(_377 + uint((uint64_t(_377) * uint64_t((-_366) * _377)) >> 32ull))) >> 32ull);
+    uint _391 = mul_hi32(_154, _377 + mul_hi32(_377, (-_366) * _377));
     uint _394 = _154 - (_391 * _366);
     bool _395 = _366 <= _394;
     uint _396 = _395 ? (_391 + 1u) : _391;

@@ -3793,6 +3793,18 @@ fn create() -> windows::core::Result<Host> {
             .map(|d| d.VendorId);
         let nvidia = vendor == Some(0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
+        let driver = adapter
+            .as_ref()
+            .filter(|_| nvidia && !on_wine())
+            .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
+            .map(|umd| Host::nvidia_driver_version_from_umd(umd as u64));
+        larp_shader::emit::set_host_refuses_wide_products(driver);
+        if larp_shader::emit::host_refuses_wide_products() {
+            tracing::info!(
+                driver,
+                "shader translation: 64-bit products and group-shared subtracts in the forms this NVIDIA driver takes"
+            );
+        }
         let ps_keep_waterfall_default = ps_keep_waterfall_default_for(
             is_amd,
             on_wine(),
