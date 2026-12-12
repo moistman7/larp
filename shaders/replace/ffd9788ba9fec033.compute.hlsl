@@ -171,7 +171,10 @@ float2 spvUnpackHalf2x16(uint value)
 
 // Preserve each distinct alpha test. The suffix identifies
 // its first site. Keep the query helpers out of line to avoid duplicating the walk in DXIL.
-bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+// Local change: cutout materials on the untextured accept path test their alpha (GimzzyLarp 60bd1c11).
+#include "leaf_alpha.hlsli"
+
+bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint leafPrim, float2 leafBary, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -202,6 +205,8 @@ bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b17 = b9 + b16;
         b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        if (b13 != 0u && !leafAccept(b15, b17 < b16 ? b9 : b17, leafPrim, leafBary, a7))
+            return false;
     }
     else
     {
@@ -264,7 +269,7 @@ bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     return 4294967295u == b18;
 }
 
-bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, float a2, float a3, float a4, float a5, float a6, uint a7, SamplerState a8)
+bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint leafPrim, float2 leafBary, uint a0, float a1, float a2, float a3, float a4, float a5, float a6, uint a7, SamplerState a8)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -294,6 +299,8 @@ bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b15 = asuint(asfloat(view_shifts.Load<uint>((min((min(b13, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b16 = b8 + b15;
         b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b14).Load<uint>((min(((b16 < b15) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        if (b12 != 0u && !leafAccept(b14, b16 < b15 ? b8 : b16, leafPrim, leafBary, a8))
+            return false;
     }
     else
     {
@@ -356,7 +363,7 @@ bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     return 4294967295u == b17;
 }
 
-bool site6_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+bool site6_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint leafPrim, float2 leafBary, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -387,6 +394,8 @@ bool site6_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b17 = b9 + b16;
         b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        if (b13 != 0u && !leafAccept(b15, b17 < b16 ? b9 : b17, leafPrim, leafBary, a7))
+            return false;
     }
     else
     {
@@ -450,7 +459,7 @@ bool site6_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     return 4294967295u == b18;
 }
 
-bool site7_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, float a2, float a3, float a4, uint a5, float a6, float a7, SamplerState a8)
+bool site7_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint leafPrim, float2 leafBary, uint a0, float a1, float a2, float a3, float a4, uint a5, float a6, float a7, SamplerState a8)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -480,6 +489,8 @@ bool site7_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b15 = asuint(asfloat(view_shifts.Load<uint>((min((min(b13, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b16 = b8 + b15;
         b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b14).Load<uint>((min(((b16 < b15) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        if (b12 != 0u && !leafAccept(b14, b16 < b15 ? b8 : b16, leafPrim, leafBary, a8))
+            return false;
     }
     else
     {
@@ -542,7 +553,7 @@ bool site7_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
     return 4294967295u == b17;
 }
 
-bool site8_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+bool site8_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint leafPrim, float2 leafBary, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
 {
     bool b0 = 0u != 1u;
     bool b1 = 1u != 0u;
@@ -573,6 +584,8 @@ bool site8_commits(float cand_t, uint cand_instance_id, uint cand_contribution, 
         uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
         uint b17 = b9 + b16;
         b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
+        if (b13 != 0u && !leafAccept(b15, b17 < b16 ? b9 : b17, leafPrim, leafBary, a7))
+            return false;
     }
     else
     {
@@ -659,7 +672,7 @@ bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, 
         count = count + 1u;
         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site0_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), a0, a1, a2, a3, a4, a5, a6, _68))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;
@@ -704,7 +717,7 @@ bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, 
         count = count + 1u;
         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site1_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, a7, _68))
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), a0, a1, a2, a3, a4, a5, a6, a7, _68))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;
@@ -749,7 +762,7 @@ bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, f
         count = count + 1u;
         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site0_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), a0, a1, a2, a3, a4, a5, a6, _68))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;
@@ -794,7 +807,7 @@ bool trace_near_6(float ox, float oy, float oz, float tmin, float dx, float dy, 
         count = count + 1u;
         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site6_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), a0, a1, a2, a3, a4, a5, a6, _68))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;
@@ -839,7 +852,7 @@ bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, 
         count = count + 1u;
         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site7_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, a7, _68))
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), a0, a1, a2, a3, a4, a5, a6, a7, _68))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;
@@ -884,7 +897,7 @@ bool trace_far_8(float ox, float oy, float oz, float tmin, float dx, float dy, f
         count = count + 1u;
         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site8_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), a0, a1, a2, a3, a4, a5, a6, _68))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;
@@ -929,7 +942,7 @@ bool trace_near_8(float ox, float oy, float oz, float tmin, float dx, float dy, 
         count = count + 1u;
         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
         if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site8_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), a0, a1, a2, a3, a4, a5, a6, _68))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;

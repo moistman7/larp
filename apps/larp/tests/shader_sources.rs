@@ -102,6 +102,30 @@ fn normalized(source: &str) -> String {
         .join(" ")
 }
 
+/// Local change: `ffd9788ba9fec033` without its `leaf_alpha.hlsli` test (GimzzyLarp 60bd1c11), so
+/// that what is left is still held to upstream's fixtures: each of the 5 candidate bodies has one
+/// `leafAccept` on its untextured accept path, and each of the 7 walks gives it the candidate's
+/// primitive and barycentrics.
+fn without_leaf_alpha(source: String) -> String {
+    const INCLUDE: &str = "#include \"leaf_alpha.hlsli\" ";
+    const PARAMS: &str = "uint leafPrim, float2 leafBary, ";
+    const ARGS: &str = "rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), ";
+    assert_eq!(source.matches(INCLUDE).count(), 1);
+    assert_eq!(source.matches(PARAMS).count(), 5);
+    assert_eq!(source.matches(ARGS).count(), 7);
+    let mut source = source.replace(INCLUDE, "").replace(PARAMS, "").replace(ARGS, "");
+    let mut tests = 0;
+    while let Some(at) = source.find("!leafAccept(") {
+        let start = source[..at].rfind("if (b").expect("the test's if");
+        let end = at + source[at..].find("return false; ").expect("the test's return") + "return false; ".len();
+        assert!(end - start < 120, "{}", &source[start..end]);
+        source.replace_range(start..end, "");
+        tests += 1;
+    }
+    assert_eq!(tests, 5);
+    source
+}
+
 // Fixtures are from the inline walks at b20145818, in comp_main order. Use the first N with an
 // identical siteN_commits signature + body, then prefix near/far from scene0/scene1.
 // The first section records helper, typed payload and BLAKE3 of the normalized candidate
@@ -187,7 +211,10 @@ bool trace_{name}(float ox, float oy, float oz, float tmin, float dx, float dy, 
 #[test]
 fn shadow_queries_preserve_inline_walks_and_site_arguments() {
     for (hash, source, fixture) in SHADOWS {
-        let source = normalized(source);
+        let mut source = normalized(source);
+        if hash == "ffd9788ba9fec033" {
+            source = without_leaf_alpha(source);
+        }
         let (helpers, main) = source.split_once("void comp_main()").unwrap();
         let fixture = fixture.replace("\r\n", "\n");
         let (walks, rows) = fixture.split_once("\n\n").unwrap();
