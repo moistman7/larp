@@ -385,6 +385,11 @@ fn hdr_look() -> HdrLook {
     HdrLook { paper: game, ui, peak, gamma, dither }
 }
 
+/// The peak the HDR picture rolls off to now, in nits.
+pub(crate) fn hdr_peak() -> f32 {
+    hdr_look().peak
+}
+
 fn ask(at: &AtomicU32, nits: Option<f64>) {
     let v = nits.filter(|v| v.is_finite()).map_or(0.0, |v| v as f32);
     at.store(v.to_bits(), Ordering::Relaxed);

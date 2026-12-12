@@ -19302,6 +19302,9 @@ impl Host {
                 }
             }
         }
+        if crate::planes::hdr() {
+            crate::hdr::tell_peak(&p.swap_chain);
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);

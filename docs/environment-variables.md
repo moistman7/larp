@@ -83,6 +83,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
 | `LARP_HDR` | `0`, `1`, `on` | `0` | HDR10 output from the title's SDR picture, its highlights lifted by the scene's gain (local change), when Windows HDR is on. Works with every frame generator and DLSS. |
 | `LARP_HDR_PEAK` | `200..10000` | `1000` | Peak the highlights roll off to with `LARP_HDR` (F10 "HDR peak brightness" while running). |
 | `LARP_HDR_GAMMA` | `1.8..2.6` | `2.2` | Gamma the title's SDR picture is decoded with under `LARP_HDR`. |
+| `LARP_HDR_METADATA` | `0`, `1` | `1` | Tells the display the peak and average brightness the HDR10 picture was made for (SMPTE ST 2086; with `LARP_HDR`, the F10 peak); `0` tells it nothing. |
 | `LARP_HDR_DITHER` | `0..4` | `1` | Local: fine noise over the picture with `LARP_HDR`, in 10-bit steps, against steps in smooth gradients; `0` none (F10 "HDR dither" while running). |
 | `LARP_HDR_NATIVE` | `0`, `1` | `0` | The title's own HDR10 mode (upstream's `LARP_HDR=1`); never together with `LARP_HDR`. |
 | `LARP_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode. |

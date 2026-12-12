@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_HDR_METADATA_TYPE_NONE,
+    DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4,
 };
 use windows::core::Interface;
 
@@ -206,6 +207,31 @@ mod tests {
     }
 
     #[test]
+    fn hdr10_metadata_encodes_bt2020_primaries_and_monitor_luminance() {
+        let m = super::hdr10_metadata([0.0005, 1015.4, 600.0]);
+        assert_eq!(m.RedPrimary, [35_400, 14_600]);
+        assert_eq!(m.GreenPrimary, [8_500, 39_850]);
+        assert_eq!(m.BluePrimary, [6_550, 2_300]);
+        assert_eq!(m.WhitePoint, [15_635, 16_450]);
+        assert_eq!(m.MaxMasteringLuminance, 1015);
+        assert_eq!(m.MinMasteringLuminance, 5);
+        assert_eq!(m.MaxContentLightLevel, 1015);
+        assert_eq!(m.MaxFrameAverageLightLevel, 600);
+    }
+
+    #[test]
+    fn the_picture_is_mastered_for_the_peak_it_rolls_off_to() {
+        use super::mastered_for;
+        // The peak is the picture's, whatever the display says of itself.
+        assert_eq!(mastered_for(1000.0, Some([0.0005, 250.0])), [0.0005, 1000.0, 250.0]);
+        // A frame's average is never above its brightest pixel.
+        assert_eq!(mastered_for(400.0, Some([0.01, 800.0])), [0.01, 400.0, 400.0]);
+        for unsaid in [None, Some([0.0, 0.0]), Some([f32::NAN, f32::NAN])] {
+            assert_eq!(mastered_for(1000.0, unsaid), [0.001, 1000.0, 1000.0]);
+        }
+    }
+
+    #[test]
     fn hdr_is_asked_for_by_1_with_spaces_around_it() {
         // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
         for v in ["1", "1 ", " 1", "\t1\r\n"] {
@@ -307,25 +333,126 @@ pub fn display_info() -> Option<[f32; 3]> {
     })
 }
 
+/// Whether the swap chain tells the display what the HDR10 picture was
+/// mastered for (`LARP_HDR_METADATA=0` tells it nothing).
+fn metadata_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::asked("LARP_HDR_METADATA") != Some(false))
+}
+
+/// HDR10 static metadata (SMPTE ST 2086) for a picture mastered for
+/// `[min, max, max_full_frame]` nits: BT.2020 primaries, D65 white, the peak
+/// as the brightest pixel and the full-frame peak as the brightest frame
+/// average.
+fn hdr10_metadata(lum: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
+    let xy = |x: f32, y: f32| [(x * 50_000.0).round() as u16, (y * 50_000.0).round() as u16];
+    let nits16 = |v: f32| v.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+    DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: xy(0.708, 0.292),
+        GreenPrimary: xy(0.170, 0.797),
+        BluePrimary: xy(0.131, 0.046),
+        WhitePoint: xy(0.3127, 0.3290),
+        MaxMasteringLuminance: lum[1].round().max(1.0) as u32,
+        MinMasteringLuminance: (lum[0] * 10_000.0).round().max(0.0) as u32,
+        MaxContentLightLevel: nits16(lum[1]),
+        MaxFrameAverageLightLevel: nits16(lum[2].min(lum[1])),
+    }
+}
+
+/// Gives `swap_chain` the metadata of a picture mastered for `lum`, or takes
+/// it away (`None`).
+fn set_metadata(swap_chain: &IDXGISwapChain3, lum: Option<[f32; 3]>) {
+    if !metadata_on() {
+        return;
+    }
+    let Ok(chain) = swap_chain.cast::<IDXGISwapChain4>() else {
+        return;
+    };
+    let result = match lum {
+        Some(lum) => {
+            let meta = hdr10_metadata(lum);
+            // SAFETY: plain integers without padding, alive through the call.
+            let bytes = unsafe {
+                std::slice::from_raw_parts((&raw const meta).cast::<u8>(), size_of::<DXGI_HDR_METADATA_HDR10>())
+            };
+            // SAFETY: our swap chain, and the struct DXGI takes for this type.
+            unsafe { chain.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes)) }
+        }
+        // SAFETY: our swap chain; this type has no data.
+        None => unsafe { chain.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, None) },
+    };
+    match (result, lum) {
+        (Ok(()), Some(lum)) => tracing::info!(
+            min_nits = lum[0],
+            max_nits = lum[1],
+            max_full_nits = lum[2],
+            "HDR10: the display told what the picture was mastered for"
+        ),
+        (Ok(()), None) => {}
+        (Err(e), _) => tracing::warn!(error = %e, "HDR10: SetHDRMetaData not taken"),
+    }
+}
+
+/// The peak last told of the HDR10 picture of ours ([`tell_peak`]), as an
+/// `f32`'s bits; 0 none.
+static PEAK_TOLD: AtomicU32 = AtomicU32::new(0);
+
+/// Local change: tells the display the peak that the HDR10 picture of ours
+/// (`crate::planes`) rolls off to. Called at every present under it; does
+/// something only when the peak changed (F10 "HDR peak brightness") or the
+/// swap chain's buffers were made anew.
+pub(crate) fn tell_peak(swap_chain: &IDXGISwapChain3) {
+    let peak = crate::planes::hdr_peak();
+    if PEAK_TOLD.swap(peak.to_bits(), Ordering::Relaxed) == peak.to_bits() {
+        return;
+    }
+    // SAFETY: our swap chain; the output is asked only for what it is.
+    let desc = unsafe { swap_chain.GetContainingOutput() }
+        .and_then(|o| o.cast::<IDXGIOutput6>())
+        .and_then(|o| unsafe { o.GetDesc1() })
+        .ok();
+    set_metadata(swap_chain, Some(mastered_for(peak, desc.map(|d| [d.MinLuminance, d.MaxFullFrameLuminance]))));
+}
+
+/// `[min, max, max_full_frame]` nits of a picture whose highlights go to
+/// `peak`, on a display whose darkest and brightest whole frames are `display`
+/// (a value it does not say: 0.001 and the peak).
+fn mastered_for(peak: f32, display: Option<[f32; 2]>) -> [f32; 3] {
+    let [min, full] = display.unwrap_or_default();
+    let min = if min.is_finite() && min > 0.0 { min } else { 0.001 };
+    let full = if full.is_finite() && full > 100.0 { full } else { peak };
+    [min, peak, full.min(peak)]
+}
+
 /// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
-/// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
+/// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`), with the
+/// metadata that goes with it.
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
     // Local change: HDR10 of ours (`crate::planes`) keeps its colour space.
     if crate::planes::hdr() {
         if format == DXGI_FORMAT_R10G10B10A2_UNORM {
             // SAFETY: our swap chain.
             let _ = unsafe { swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) };
+            // (these buffers have been told nothing)
+            PEAK_TOLD.store(0, Ordering::Relaxed);
+            tell_peak(swap_chain);
         }
         return;
     }
-    let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    let lum = display_info();
+    let want_hdr = lum.is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
     } else {
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
     };
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
-    HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
+    let was_hdr = HDR_ACTIVE.swap(want_hdr && ok, Ordering::Relaxed);
+    if want_hdr && ok {
+        set_metadata(swap_chain, lum);
+    } else if was_hdr {
+        set_metadata(swap_chain, None);
+    }
     if want_hdr {
         if ok {
             tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
