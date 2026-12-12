@@ -362,6 +362,7 @@ pub fn track(
     // inside a loop where other lanes of the quad may already have exited; by
     // strict DXIL rules screen-space derivatives are undefined there, though
     // the Windows RDNA 1 driver handles it in practice and avoids the hang.
+    let mut own_offsets = Vec::new();
     if !(stage == HwStage::Ps && crate::emit::ps_keep_waterfall_enabled()) {
         for (block, (accesses, mut reads, loads)) in offset_at {
             reads.sort_unstable();
@@ -370,7 +371,24 @@ pub fn track(
                 out.waterfall.compares.extend(proof.compares);
                 out.waterfall.reads.extend(proof.reads);
                 out.waterfall.loads.extend(loads);
+            } else {
+                own_offsets.push((block, reads, loads));
             }
+        }
+    }
+    // A first lane's read that a ray-query site's entry makes the lane's own
+    // (`emit::sites::own_lane_read`, which the sites' checks prove may be): no value of the
+    // wave's for the passes that ask here. Where it is a table offset (it picks only
+    // descriptors that only per-lane loads read), each lane loads its own entry, as a proven
+    // loop's lanes do. (From the larp-site-tables-64 release; there only the offsets.)
+    for v in own_lane_reads(p) {
+        if !out.waterfall.reads.contains(&v) {
+            out.waterfall.reads.push(v);
+        }
+    }
+    for (_, reads, loads) in own_offsets {
+        if reads.iter().all(|v| out.waterfall.reads.contains(v)) {
+            out.waterfall.loads.extend(loads);
         }
     }
     out.lane_copied = t.lane_copied.take();
@@ -382,6 +400,21 @@ pub fn track(
         .filter_map(|d| t.root_indexed_view(d, &out.scalar))
         .collect();
     Ok(out)
+}
+
+/// The values of `p`'s first-lane reads that are each lane's own
+/// (`emit::sites::own_lane_offsets`: none but in a program with its sites substituted).
+fn own_lane_reads(p: &Program) -> Vec<Value> {
+    let own = crate::emit::sites::own_lane_offsets(p);
+    if own.is_empty() {
+        return Vec::new();
+    }
+    p.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| i.name() == "v_readfirstlane_b32" && own.contains(&i.machine.offset))
+        .flat_map(|i| i.writes.iter().map(|w| w.1))
+        .collect()
 }
 
 /// A dword after copy propagation.

@@ -677,6 +677,17 @@ impl Shader {
         h
     }
 
+    /// The handle of the ray-tracing structure the view heap shows at slot `index`
+    /// (`ResourceDescriptorHeap[index]` as a `RaytracingAccelerationStructure`: the host shows a
+    /// host top level at each slot the title wrote with a structure view), made in `block`.
+    /// The index is the wave's.
+    pub fn rtas_heap_handle(&mut self, block: usize, index: V) -> V {
+        // (shape 16: a ray-tracing structure)
+        let h = self.heap_handle(block, index, false, false, (16, 0));
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        h
+    }
+
     /// The handle of the host ray-tracing structure `t<slot>` in [`ROOT_CBV_SPACE`]
     /// (`crate::emit::sites::SLOT_RTAS`), made in the entry block.
     pub fn rtas_handle(&mut self, slot: u8) -> V {

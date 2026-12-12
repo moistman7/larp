@@ -104,6 +104,9 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// The nodes it may hold before it overflows: [`MAX_NODES`], or what [`structure_sized`]
+    /// asked for.
+    cap: usize,
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -140,6 +143,11 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+/// For [`structure_sized`]: nodes per pair of blocks. The ray-query sites' checks of
+/// `CS_TraceShadowRays_FullAdaptive` (`emit::sites`, 4 walks and their bodies in 1448 blocks)
+/// build about 4.65 per pair (9.7 million nodes); 8 leaves room for that, and a table only
+/// grows as far as its conditions need.
+const NODES_PER_BLOCK_PAIR: usize = 8;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -189,10 +197,11 @@ impl Hasher for FxWords {
     }
 }
 
-/// Bits of a node number in a slot of [`Bools::unique`] (every node number is below
-/// `MAX_NODES`); the hash bits above them tell most other nodes apart without reading them.
-const NODE_BITS: u32 = MAX_NODES.trailing_zeros();
-const _: () = assert!(MAX_NODES.is_power_of_two() && NODE_BITS < 32);
+/// Bits of a node number in a slot of [`Bools::unique`] (every node number is below 2 to
+/// this, the most [`structure_sized`] lets a table hold); the hash bits above them tell most
+/// other nodes apart without reading them.
+const NODE_BITS: u32 = 24;
+const _: () = assert!(MAX_NODES <= 1 << NODE_BITS && NODE_BITS < 32);
 /// Slots in a fresh `unique` table; it doubles when more than half full.
 const UNIQUE_MIN: usize = 1 << 8;
 
@@ -242,6 +251,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            cap: MAX_NODES,
         }
     }
 
@@ -279,6 +289,7 @@ impl Bools {
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
+            cap: self.cap,
         }
     }
 
@@ -286,7 +297,7 @@ impl Bools {
     /// table's order, so the same function. `memo` holds the nodes of `other` this
     /// made before. Every atom of `other` has a variable here.
     fn import(&mut self, other: &Bools, x: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
-        self.import_bounded(other, x, memo, MAX_NODES)
+        self.import_bounded(other, x, memo, self.cap)
             .unwrap_or(Bool::FALSE)
     }
 
@@ -461,7 +472,7 @@ impl Bools {
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
-        self.mk_bounded(v, lo, hi, MAX_NODES).unwrap_or(Bool::FALSE)
+        self.mk_bounded(v, lo, hi, self.cap).unwrap_or(Bool::FALSE)
     }
 
     fn mk_bounded(&mut self, v: u32, lo: Bool, hi: Bool, limit: usize) -> Option<Bool> {
@@ -483,7 +494,7 @@ impl Bools {
             }
             at = (at + 1) & mask;
         }
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.cap {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return None;
@@ -526,7 +537,7 @@ impl Bools {
     }
 
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
-        self.ite_bounded(f, g, h, MAX_NODES).unwrap_or(Bool::FALSE)
+        self.ite_bounded(f, g, h, self.cap).unwrap_or(Bool::FALSE)
     }
 
     /// [`Self::ite`] that gives up (`None`) once building it would grow `self.nodes`
@@ -897,6 +908,28 @@ impl Bools {
         self.ite(f, hi, lo)
     }
 
+    /// `b` where each of `vars` (nodes of one variable, [`Self::var`]) is true: what
+    /// [`Self::compose`] with true for each in turn gives, in one walk. `done` keeps what the
+    /// calls with the same `vars` found.
+    pub(crate) fn assume(&mut self, b: Bool, vars: &[Bool], done: &mut HashMap<Bool, Bool>) -> Bool {
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        if v == TERMINAL || vars.is_empty() {
+            return b;
+        }
+        if let Some(&r) = done.get(&b) {
+            return r;
+        }
+        let r = if vars.iter().any(|x| self.nodes[x.0 as usize].0 == v) {
+            self.assume(hi, vars, done)
+        } else {
+            let lo = self.assume(lo, vars, done);
+            let hi = self.assume(hi, vars, done);
+            self.mk(v, lo, hi)
+        };
+        done.insert(b, r);
+        r
+    }
+
     /// `b` with every atom born at a reverse-postorder index for which `gone` holds
     /// existentially quantified: what still holds for some value of those atoms.
     pub(crate) fn forget_where(&mut self, b: Bool, gone: &dyn Fn(usize) -> bool) -> Bool {
@@ -1085,7 +1118,7 @@ impl Reordered {
         if self.rejected.get(&x).is_some_and(|&tried| budget <= tried) {
             return None;
         }
-        let limit = self.b.nodes.len().saturating_add(budget).min(MAX_NODES);
+        let limit = self.b.nodes.len().saturating_add(budget).min(self.b.cap);
         let Some(r) = self.b.import_bounded(of, x, &mut self.from, limit) else {
             if !self.b.overflowed() {
                 self.rejected.insert(x, budget);
@@ -1245,8 +1278,23 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    structure_in(program, wide, MAX_NODES)
+}
+
+/// [`structure`] with a table that may hold more conditions for a large program:
+/// [`NODES_PER_BLOCK_PAIR`] for each pair of its blocks, at least [`MAX_NODES`]. For the checks
+/// of the ray-query sites (`emit::sites`), whose programs are the largest; the lowering's
+/// own structurisation keeps [`MAX_NODES`].
+pub(crate) fn structure_sized(program: &Program) -> Result<Structured, ShaderError> {
+    let n = program.blocks.len();
+    let cap = MAX_NODES.max(n.saturating_mul(n).saturating_mul(NODES_PER_BLOCK_PAIR)).min(1 << NODE_BITS);
+    structure_in(program, &HashSet::new(), cap)
+}
+
+fn structure_in(program: &Program, wide: &HashSet<usize>, cap: usize) -> Result<Structured, ShaderError> {
     let _zone = larp_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
+    l.b.cap = cap;
     l.wide = wide.clone();
     for &b in wide {
         if let Some(slot) = l.wide_bits.get_mut(b) {

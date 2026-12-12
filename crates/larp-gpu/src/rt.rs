@@ -135,12 +135,13 @@ const POOL_CHUNK: u64 = 1 << 20;
 /// (where the title's allocators put a structure in a block was not read).
 const BLOCK_CHUNK: u64 = 64 << 10;
 
-/// The root UAV `u<SLOT_POOL> space1` of a replacement that declares positions: the pool
-/// ([`Range`]), read only.
-pub(crate) const SLOT_POOL: u8 = 254;
+/// The root UAV `u<SLOT_POOL> space1` of a replacement that declares positions, or of a
+/// translated program whose query sites give the committed triangle's corners
+/// (`larp_shader::emit::sites`): the pool ([`Range`]), read only.
+pub(crate) const SLOT_POOL: u8 = larp_shader::emit::sites::SLOT_POOL;
 /// The root UAV `u<SLOT_INSTANCES + k> space1`: the instance array of the top level bound at
 /// `t<SLOT_RTAS + k>` (in the pool, read only), beside the structure view `k`.
-pub(crate) const SLOT_INSTANCES: u8 = larp_shader::emit::sites::SLOT_RTAS;
+pub(crate) const SLOT_INSTANCES: u8 = larp_shader::emit::sites::SLOT_INSTANCES;
 
 /// The structure view whose instance array root UAV `slot` is.
 pub(crate) fn instances_view(slot: u8) -> Option<usize> {
@@ -5463,7 +5464,8 @@ pub(crate) fn report(frames: f64) {
                 continue;
             }
             // The structure slot the site's view is bound at (`structure` keys by it).
-            let view = larp_shader::emit::sites::view_slot(s as u32).unwrap_or(0) as usize;
+            // (a view from the view heap has no slot, and no top level bound is shown for it)
+            let view = larp_shader::emit::sites::view_slot(s as u32).map_or(usize::MAX, |k| k as usize);
             // (lanes traced, candidates, commits, committed hits)
             let lanes = cell(0);
             if lanes == 0 {

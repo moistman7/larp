@@ -208,9 +208,14 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
         ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),
         ("emit/sites.rs", "mod plan;"),
-        ("emit/sites.rs", "pub(crate) use plan::note;"),
+        (
+            "emit/sites.rs",
+            "pub(crate) use plan::{candidate_loops, note, own_lane_offsets, own_lane_read};",
+        ),
         // The precomputed container hash still passes through listed(hash).
         ("emit/sites.rs", "plan::substituted(hash, native, p)"),
+        // Only for the sites of a substituted program, whose key has the plan's digest.
+        ("emit/sites.rs", "let found = plan::unique_inst(p, site.view)"),
     ]
     .into_iter()
     .map(|(f, s)| (f.to_owned(), s.to_owned()))
@@ -280,7 +285,20 @@ fn core_reaches_scoped_only_at_known_sites() {
     );
     assert_eq!(
         extract_exports("emit/sites/plan.rs"),
-        vec!["fn substituted", "fn note"]
+        vec![
+            "struct Plan",
+            "fn len",
+            "fn plan",
+            // These four say something only of a substituted program (its synthetic
+            // instructions, or its entry's sites).
+            "fn candidate_loops",
+            "fn unique_inst",
+            "fn own_lane_read",
+            "fn own_lane_offsets",
+            "fn apply",
+            "fn substituted",
+            "fn note",
+        ]
     );
     assert_eq!(
         extract_exports("emit/bitcode/pairs.rs"),

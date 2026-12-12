@@ -1179,8 +1179,15 @@ fn initialized_nvidia_shadow_info<T>(
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
+///
+/// A translation that traces host ray queries of its own (`sites::TABLE`) keeps its code: it
+/// follows the program, where the replacement is another translation of it by hand.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    if host.root_srvs.iter().any(|&s| is_rtas_slot(s)) {
+        tracing::debug!(hash, stage, "shader replacement: not used, the translation traces host ray queries");
+        return None;
+    }
     // A diagnostics build's counters variant, when it has one for the heap in use.
     let o3_variant = o3_for_heap(wide_heap(), hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
